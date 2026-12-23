@@ -1,0 +1,326 @@
+/// The hand-off to the original tool. Every tool here decides, before it reads any input or
+/// writes any output, whether it covers a call; if not, the process becomes the original.
+namespace original
+
+pub extern service HostSys {
+    fn execv(path: std.ffi.CStr, @ptr argv: [u64]) -> i32 fails { std.os.Errno } = "execv";
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn fcntl(fd: i32, cmd: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn geteuid() -> u32 = "geteuid";
+    fn fstat(fd: i32, @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "fstat";
+    fn lstat(@ptr path: [u8], @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "lstat";
+    fn mkostemp(@ptr mut template: [u8], flags: i32) -> i32 fails { std.os.Errno } = "mkostemp";
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    fn llistxattr(@ptr path: [u8], list: u64, size: u64) -> i64 fails { std.os.Errno } = "llistxattr";
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
+    fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
+    fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 fails { std.os.Errno } = "write";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn dup(fd: i32) -> i32 fails { std.os.Errno } = "dup";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open";
+    fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn memfd_create(@ptr name: [u8], flags: u32) -> i32 fails { std.os.Errno } = "memfd_create";
+    fn quit(code: i32) = "_exit";
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn poll(@ptr mut watched: [u64], count: u64, wait: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn getpid() -> i32 = "getpid";
+    fn getppid() -> i32 = "getppid";
+    fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
+    fn signal(number: i32, handler: u64) -> u64 = "signal";
+    fn prctl(what: i32, value: u64) -> i32 fails { std.os.Errno } = "prctl";
+    fn find(@ptr name: [u8], @ptr wish: [u8], @ptr mut path: [u8], room: u64) -> i32 = "bt_find";
+    /// What to say, with a zero byte at its end, and how to end when no memory is left. It must stay in place.
+    fn when_empty(@ptr said: [u8], code: i32) = "bt_when_empty";
+    /// The file to remove then; an empty path for none.
+    fn half_made(@ptr path: [u8]) = "bt_half_made";
+}
+
+/// What an edit has to know about a file, from Linux x86-64's `struct stat`.
+@derive(Copy, Eq)
+pub struct FileFacts { pub dev: u64, pub inode: u64, pub mode: u32, pub uid: u32, pub gid: u32 }
+
+priv fn facts_of(raw: [u8]) -> FileFacts {
+    FileFacts {
+        dev: std.bytes.load_u64_le(raw, 0u64),
+        inode: std.bytes.load_u64_le(raw, 8u64),
+        mode: std.bytes.load_u32_le(raw, 24u64),
+        uid: std.bytes.load_u32_le(raw, 28u64),
+        gid: std.bytes.load_u32_le(raw, 32u64),
+    }
+}
+
+pub fn facts_of_fd(fd: i32) -> FileFacts needs { HostSys } fails { std.os.Errno } {
+    let raw: [u8; 144] = [0u8; 144]
+    let _ = HostSys.fstat(fd, mut raw)?
+    facts_of(raw)
+}
+
+/// `path` with the zero byte C wants at its end. `std.ffi.CStr` needs an arena, which costs a dozen
+/// system calls for each path.
+priv fn c_text(path: str) -> std.bytes.Bytes fails { std.os.Errno } {
+    let raw: [u8] = path
+    if std.bytes.find_byte(raw, 0u64, raw.len, 0u8) < raw.len { fail std.os.Errno { code: 22i32 } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len + 1u64)
+    out.push_bytes(raw)
+    out.push_byte(0u8)
+    out
+}
+
+/// Facts about `path` itself, not about what a link points to.
+pub fn facts_of_path(path: str) -> FileFacts needs { HostSys } fails { std.os.Errno } {
+    let raw: [u8; 144] = [0u8; 144]
+    let name: std.bytes.Bytes = c_text(path)?
+    let _ = HostSys.lstat(name.view_of(), mut raw)?
+    facts_of(raw)
+}
+
+/// Whether the file or folder carries extended attributes, such as an access list. True as well when
+/// that can't be found out, unless its file system has none.
+pub fn has_xattrs(path: str) -> bool needs { HostSys } {
+    try {
+        let name: std.bytes.Bytes = c_text(path)?
+        HostSys.llistxattr(name.view_of(), 0u64, 0u64)? > 0i64
+    } catch { std.os.Errno { code } => code != 95i32 }
+}
+
+pub fn remove(path: str) needs { HostSys } fails { std.os.Errno } {
+    let name: std.bytes.Bytes = c_text(path)?
+    let _ = HostSys.unlink(name.view_of())?
+}
+
+pub fn rename(from: str, to: str) needs { HostSys } fails { std.os.Errno } {
+    let a: std.bytes.Bytes = c_text(from)?
+    let b: std.bytes.Bytes = c_text(to)?
+    let _ = HostSys.rename(a.view_of(), b.view_of())?
+}
+
+/// The name this process was called by, which GNU tools put in front of every message.
+/// `fallback` where the system can't say.
+pub fn called_as(fallback: str) -> std.bytes.Bytes needs { std.sys.Env } {
+    if std.os.argv0_bytes() is .Some(name) { if name.len() > 0u64 { return name.clone() } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(fallback)
+    out
+}
+
+/// Whether file descriptor `fd` is open.
+pub fn fd_open(fd: i32) -> bool needs { HostSys } {
+    try { let _ = HostSys.fcntl(fd, 1i32)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Whether standard input can be read the usual way: open, not a folder, and not set to
+/// non-blocking, where a read fails instead of waiting.
+pub fn stdin_readable() -> bool needs { HostSys, std.sys.Fs } {
+    let flags: i32 = try { HostSys.fcntl(0i32, 3i32)? } catch { std.os.Errno { .. } => return false }
+    if (flags & 0o4000i32) != 0i32 { return false }
+    try {
+        !(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/fd/0"))?.kind is .Dir)
+    } catch { std.sys.IoError { .. } => true }
+}
+
+/// Whether the caller asked for the originals everywhere.
+pub fn switched_off() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_TOOLS_OFF") is .Some(v) { v == "1" } else { false }
+}
+
+/// The original `name`: `override_var` when it holds an absolute path, else the first standard folder
+/// that has it. `start.c` passes over this very program and everything that leads back to a Blood tool.
+priv fn find(name: str, override_var: str) -> Option<str> needs { HostSys, std.sys.Env } {
+    let wish: std.bytes.Bytes = std.bytes.Bytes.new()
+    if std.sys.Env.var(override_var) is .Some(p) { wish.push_str(p) }
+    wish.push_byte(0u8)
+    let called: std.bytes.Bytes = std.bytes.Bytes.new()
+    called.push_str(name); called.push_byte(0u8)
+    let path: Vec<u8> = Vec.filled(4096u64, 0u8)
+    if HostSys.find(called.view_of(), wish.view_of(), mut path.slice_mut(0u64, 4096u64), 4096u64) == 0i32 { return .None }
+    let v: [u8] = path.view_of()
+    .Some(std.text.from_utf8_lossy(v[0u64..std.bytes.find_byte(v, 0u64, v.len, 0u8)]))
+}
+
+/// Whether there is an original to hand over to.
+pub fn is_there(name: str, override_var: str) -> bool needs { HostSys, std.sys.Env } { find(name, override_var) is .Some(_) }
+
+priv fn write_whole(fd: i32, data: [u8]) needs { HostSys } fails { std.os.Errno } {
+    let rest: [u8] = data
+    while rest.len > 0u64 {
+        let n: i64 = try { HostSys.write(fd, rest, rest.len)? } catch { std.os.Errno { code } => if code == 4i32 { 0i64 } else { fail std.os.Errno { code } } }
+        rest = rest[n.to_u64()..rest.len]
+    }
+}
+
+/// Moves standard input back by `n` bytes. Answers false where that can't be done, as with a pipe.
+pub fn rewind_stdin(n: u64) -> bool needs { HostSys } {
+    try { let _ = HostSys.lseek(0i32, 0i64 - n.to_i64(), 1i32)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Makes the file `path` standard input. It stays the same open file from then on, whatever happens
+/// to its name.
+pub fn open_as_stdin(path: str) -> bool needs { HostSys } {
+    try {
+        let name: std.bytes.Bytes = c_text(path)?
+        let fd: i32 = HostSys.open(name.view_of(), 0i32)?
+        if fd != 0i32 {
+            let _ = HostSys.dup2(fd, 0i32)?
+            let _ = HostSys.close(fd)?
+        }
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Whether two more descriptors can be opened, which is what [[feed]] needs.
+pub fn room_for_pipe() -> bool needs { HostSys } {
+    let a: i32 = try { HostSys.dup(0i32)? } catch { std.os.Errno { .. } => return false }
+    let ok: bool = try { let _ = HostSys.close(HostSys.dup(0i32)?)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try HostSys.close(a)
+    ok
+}
+
+/// Makes `data` all there is on standard input.
+pub fn stdin_from(data: [u8]) -> bool needs { HostSys } {
+    try {
+        let name: std.bytes.Bytes = c_text("stdin")?
+        let fd: i32 = HostSys.memfd_create(name.view_of(), 0u32)?
+        write_whole(fd, data)?
+        let _ = HostSys.lseek(fd, 0i64, 0i32)?
+        let _ = HostSys.dup2(fd, 0i32)?
+        let _ = HostSys.close(fd)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// How [[feed]] ended: the original's exit status, why standard input could not be read to its end, or
+/// 0, and whether the original may have missed something for another reason.
+pub struct Fed { pub code: u8, pub read_error: i32, pub broken: bool }
+
+/// How far [[pass_lines]] came.
+@derive(Eq, Copy)
+priv enum Passed { All, ReaderLeft, NotRead { code: i32 }, NotWritten }
+
+/// Runs the original as a child, gives it `taken` and then standard input as it comes, and waits for
+/// it. This process stays, so it sees a failed read, and the original's end is its own end, signals
+/// included. Only whole lines are passed on: one that a failed read cuts off is no line for the
+/// original either. `.None` when the child could not be started.
+pub fn feed(name: str, override_var: str, args: Vec<std.bytes.Bytes>, taken: [u8], sep: u8) -> Option<Fed> needs { HostSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ends: [i32; 2] = [0i32; 2]
+    // Both ends close by themselves when the child becomes the original.
+    let piped: bool = try { let _ = HostSys.pipe2(mut ends, 0o2000000i32)?; true } catch { std.os.Errno { .. } => false }
+    if !piped { return .None }
+    let me: i32 = HostSys.getpid()
+    // Whoever started us may ignore the end of children, and then nobody would learn how ours ended.
+    let before: u64 = HostSys.signal(17i32, 0u64)
+    let child: i32 = try { HostSys.fork()? } catch { std.os.Errno { .. } => {
+        for fd in [ends[0], ends[1]] { let _ = try HostSys.close(fd) }
+        return .None
+    } }
+    if child == 0i32 {
+        // Should this process be killed, the original goes with it, as if they were one.
+        let _ = try HostSys.prctl(1i32, 9u64)
+        if before == 1u64 { let _ = HostSys.signal(17i32, 1u64) }
+        if HostSys.getppid() != me { HostSys.quit(1i32) }
+        let ready: bool = try { let _ = HostSys.dup2(ends[0], 0i32)?; true } catch { std.os.Errno { .. } => false }
+        let code: u8 = if ready { run(name, override_var, args) } else {
+            std.sys.Stdio.eprintln("$name: couldn't pass the input on")
+            4u8
+        }
+        HostSys.quit(code.to_i32())
+    }
+    let _ = try HostSys.close(ends[0])
+    // A child that has ended shows as a failed write, not as a signal here.
+    let _ = HostSys.signal(13i32, 1u64)
+    let passed: Passed = pass_lines(taken, ends[1], sep)
+    let broken: bool = passed is .NotWritten
+    let closed: bool = try { let _ = HostSys.close(ends[1])?; true } catch { std.os.Errno { .. } => false }
+    if !closed {
+        // It would wait for ever for the end of its input.
+        let _ = try HostSys.kill(child, 9i32)
+        broken = true
+    }
+    let status: [i32; 1] = [0i32]
+    loop {
+        try { let _ = HostSys.waitpid(child, mut status, 0i32)? } catch { std.os.Errno { code } => {
+            if code == 4i32 { continue }
+            broken = true
+        } }
+        break
+    }
+    let read_error: i32 = if passed is .NotRead { code } { code } else { 0i32 }
+    if !closed { return .Some(Fed { code: 4u8, read_error, broken }) }
+    let ended_by: i32 = status[0] & 127i32
+    if ended_by != 0i32 {
+        let _ = HostSys.signal(ended_by, 0u64)
+        let _ = try HostSys.kill(me, ended_by)
+        return .Some(Fed { code: (128i32 + ended_by).to_u8(), read_error: 0i32, broken })
+    }
+    .Some(Fed { code: ((status[0] >> 8i32) & 255i32).to_u8(), read_error, broken })
+}
+
+/// Passes `taken` and then standard input to `to`, line by line, until either end is done.
+priv fn pass_lines(taken: [u8], to: i32, sep: u8) -> Passed needs { HostSys } {
+    let held: std.bytes.Bytes = std.bytes.Bytes.new()
+    held.push_bytes(taken)
+    let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let fresh: u64 = 0u64
+    loop {
+        // Only the bytes since the last round can hold a new end of line.
+        let cut: u64 = held.len()
+        while cut > fresh && held.byte(cut - 1u64) != sep { cut -= 1u64 }
+        if cut > fresh {
+            try { write_whole(to, held.view_range(0u64, cut))? } catch { std.os.Errno { code } => return if code == 32i32 { .ReaderLeft } else { .NotWritten } }
+            held.consume(cut)
+        }
+        fresh = held.len()
+        // Two `struct pollfd`: standard input to read, and the pipe, which reports a reader that left.
+        let watched: [u64; 2] = [1u64 << 32u64, to.to_u64()]
+        try { let _ = HostSys.poll(mut watched, 2u64, 0i32 - 1i32)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { return .NotRead { code } } }
+        if (watched[1] >> 48u64) != 0u64 { return .ReaderLeft }
+        if (watched[0] >> 48u64) == 0u64 { continue }
+        let n: i64 = try { HostSys.read(0i32, mut buf.slice_mut(0u64, 65536u64), 65536u64)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { return .NotRead { code } } }
+        if n <= 0i64 {
+            try { write_whole(to, held.view_of())? } catch { std.os.Errno { code } => return if code == 32i32 { .ReaderLeft } else { .NotWritten } }
+            return .All
+        }
+        held.push_bytes(buf.view_of()[0u64..n.to_u64()])
+    }
+}
+
+/// Reads what is left on standard input onto the end of `into`. Answers the error of a failed read,
+/// or 0.
+pub fn read_rest(mut into: std.bytes.Bytes) -> i32 needs { HostSys } {
+    let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+    loop {
+        let n: i64 = try { HostSys.read(0i32, mut buf.slice_mut(0u64, 65536u64), 65536u64)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { return code } }
+        if n <= 0i64 { return 0i32 }
+        into.push_bytes(buf.view_of()[0u64..n.to_u64()])
+    }
+}
+
+/// Becomes the original `name` with the same arguments, byte for byte, under the same name.
+/// Returns only when that failed.
+pub fn run(name: str, override_var: str, args: Vec<std.bytes.Bytes>) -> u8 needs { HostSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(path) = find(name, override_var) else {
+        std.sys.Stdio.eprintln("$name: the original $name was not found; set $override_var to its absolute path")
+        return 127
+    }
+    let shown: std.bytes.Bytes = called_as(name)
+    provide { std.mem.Arena } {
+        try {
+            let program: std.ffi.CStr = std.ffi.CStr.from_str(path)?
+            let argv: Vec<u64> = [std.ffi.CStr.from_bytes(shown)?.as_ptr()]
+            for a in args { argv.push(std.ffi.CStr.from_bytes(a)?.as_ptr()) }
+            argv.push(0u64)
+            let _ = HostSys.execv(program, argv)?
+            127
+        } catch {
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("$name: cannot run $path: ${std.sys.io_of(code, "")}")
+                127
+            },
+            std.Malformed { .. } => 127,
+        }
+    }
+}

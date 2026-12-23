@@ -1,0 +1,18 @@
+namespace jq;
+
+/// Local time is the original's: what `%Z` prints depends on the time zone's files, on rules in `TZ`,
+/// and on what was converted before. `takes_zone` finds the filters that need it.
+///
+/// Whether a date format asks for the zone: `%Z`, or `%s`, which takes the date for local time.
+priv fn takes_zone(format: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < format.len {
+        if format[i] != '%' { i += 1u64; continue }
+        i += 1u64
+        // Flags, a width, and E or O may come before the letter.
+        while i < format.len && (format[i] == '-' || format[i] == '_' || format[i] == '^' || format[i] == '#' || format[i] == '+' || format[i] == 'E' || format[i] == 'O' || (format[i] >= '0' && format[i] <= '9')) { i += 1u64 }
+        if i < format.len && (format[i] == 'Z' || format[i] == 's') { return true }
+        i += 1u64
+    }
+    false
+}

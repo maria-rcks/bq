@@ -1,0 +1,184 @@
+/// Lines of JSON on several cores. The plans used here turn the bytes of one document into bytes of
+/// output and touch nothing else, so parts of a file can be done at the same time and written in
+/// order. Each core reads its own part. It stops at the first document it isn't sure of; everything
+/// from there on is dropped, and the ordinary loop, which knows every case, goes on from that place.
+namespace jq
+
+/// What one core takes at a time, and how many of them work.
+priv const PART: u64 = 262_144u64
+priv const LANES: u64 = 8u64
+/// How far past its part a core looks for the end of the last line.
+priv const PAST: u64 = 16_384u64
+
+/// One core's part of the file, `from..to` moved to the next starts of lines, and what became of it.
+priv struct Lane {
+    priv from: u64,
+    priv to: u64,
+    priv inp: std.bytes.Bytes,
+    priv out: std.bytes.Bytes,
+    priv slots: Vec<Span>,
+    priv dup: DupScratch,
+    /// Where the first line starts, and where the last finished document ends.
+    priv start: u64,
+    priv end: u64,
+    priv line: u64,
+    priv col: u64,
+    /// Every line that begins in the part is done.
+    priv whole: bool,
+    priv any: bool,
+    priv produced: bool,
+    priv truthy: bool,
+}
+
+/// Whether documents can be done ahead under this plan.
+priv fn can_go_ahead(ctx: Ctx) -> bool {
+    if ctx.unbuffered || ctx.to_terminal || ctx.slurp || !(ctx.slurp_plan is .Hold) { return false }
+    match ctx.direct {
+        .Fields { .. } => true,
+        .Identity { .. } => !ctx.fmt.sorted,
+        _ => false,
+    }
+}
+
+/// Reads `len` bytes at `at`, or up to the end of the file. False when that fails: the ordinary
+/// loop then meets the same error and reports it.
+priv fn read_piece(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let got: u64 = 0u64
+    try {
+        while got < len {
+            let n: u64 = std.sys.Fs.read_at(fd, at + got, len - got, mut into)?
+            if n == 0u64 { break }
+            got += n
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn run_lane(mut l: Lane, fd: std.os.Fd, size: u64, direct: DirectPlan, fmt: Format, style: EmitStyle) needs { std.sys.Fs } {
+    // One byte before the part tells whether a line starts right with it.
+    let base: u64 = if l.from == 0u64 { 0u64 } else { l.from - 1u64 }
+    l.inp.clear(); l.out.clear()
+    l.whole = false; l.any = false; l.produced = false; l.line = 0u64; l.col = 1u64
+    l.start = l.from; l.end = l.from
+    if !read_piece(fd, base, l.to + PAST - base, mut l.inp) { return }
+    let data: [u8] = l.inp.view_of()
+    // The file has become shorter: whoever reads it in order finds that out.
+    if data.len < l.to - base { return }
+    let first: u64 = if l.from == 0u64 { 0u64 } else { std.bytes.find_byte(data, 0u64, data.len, '\n') + 1u64 }
+    let last: u64 = if l.to >= size { data.len } else {
+        let nl: u64 = std.bytes.find_byte(data, l.to - 1u64 - base, data.len, '\n')
+        nl + 1u64
+    }
+    if first > data.len || last > data.len || first > last { return }
+    l.start = base + first; l.end = l.start
+    let own: [u8] = data[0..last]
+    let odd: u64 = std.bytes.find_byte2(own, first, last, '\\', 127u8)
+    if odd < last && (std.bytes.find_byte(own, odd, last, 127u8) < last || bad_pair(own[odd..last]).is_some()) { return }
+    let pos: u64 = first
+    let seen: u64 = 0u64
+    let hits: u64 = 0u64
+    if !(l.dup.small.len() > 0u64) { l.dup = make_dup_scratch() }
+    loop {
+        let at: u64 = skip_json_space(own, pos)
+        if at >= last { pos = last; l.whole = true; break }
+        let saved: u64 = l.out.len()
+        let c: u8 = own[at]
+        let r: StepOutcome = match direct {
+            .Fields { plan } => if c != '{' { .Fallback } else {
+                let picks: bool = plan.emit is EmitKind.WholeObject && plan.pred_root is .Some
+                let got: StepOutcome = fast_plan_at_mode(mut l.out, mut l.slots, mut l.dup, own, at, plan, fmt, style, seen >= 32u64 && hits * 4u64 < seen)
+                if picks { seen += 1u64; if got is .Emitted { .. } { hits += 1u64 } }
+                got
+            },
+            .Identity { obj_only } => if c != '{' && (obj_only || (c != '[' && c != '"')) { .Fallback }
+                else if !fmt.compact { fast_identity_pretty_at(mut l.out, mut l.dup, own, at, false, style) }
+                else {
+                    let clean_end: u64 = 0u64
+                    let got: StepOutcome = fast_identity_compact_at(mut l.out, mut l.dup, own, at, false, style, mut clean_end)
+                    if clean_end != 0u64 && got is .Emitted { .. } {
+                        l.out.push_bytes(own[at..clean_end])
+                        if !(style is .Join) { l.out.push_byte('\n') }
+                    }
+                    got
+                },
+            _ => .Fallback,
+        }
+        match r {
+            .Emitted { end, truthy } => { pos = end; l.any = true; l.produced = true; l.truthy = truthy },
+            .Skipped { end } => { pos = end; l.any = true },
+            .Fallback => { l.out.truncate(saved); break },
+        }
+    }
+    let (line, col) = advance_pos(own[first..pos], 0u64, 1u64)
+    l.line = line; l.col = col
+    l.end = base + pos
+}
+
+/// Writes every full block at once and keeps the rest, like `write_blocks`.
+priv fn write_ahead(mut out: std.bytes.Bytes, more: [u8]) needs { std.sys.Stdio } fails { Fault } {
+    let total: u64 = out.len() + more.len
+    if total <= OUT_BLOCK { out.push_bytes(more); return }
+    let at: u64 = 0u64
+    if out.len() > 0u64 {
+        at = if out.len() < OUT_BLOCK { OUT_BLOCK - out.len() } else { 0u64 }
+        out.push_bytes(more[0..at])
+        write_blocks(mut out)?
+        if out.len() + more.len - at <= OUT_BLOCK { out.push_bytes(more[at..more.len]); return }
+        write_stdout(out.view_of())?
+        out.clear()
+    }
+    let full: u64 = at + (more.len - at - 1u64) / OUT_BLOCK * OUT_BLOCK
+    if full > at { write_stdout(more[at..full])? }
+    out.push_bytes(more[full..more.len])
+}
+
+/// The first line has to look like a whole document: a large single one is not for this.
+priv fn one_a_line(fd: std.os.Fd, at: u64) -> bool needs { std.sys.Fs } {
+    let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PAST)
+    if !read_piece(fd, at, PAST, mut head) { return false }
+    let v: [u8] = head.view_of()
+    let nl: u64 = std.bytes.find_byte(v, 0u64, v.len, '\n')
+    if nl == 0u64 || nl >= v.len { return false }
+    let e: u64 = if v[nl - 1u64] == '\r' && nl > 1u64 { nl - 2u64 } else { nl - 1u64 }
+    v[0] == '{' && v[e] == '}' || v[0] == '[' && v[e] == ']' && nl > 1u64
+}
+
+/// Does what it can of the file from `at`, where a document may start, and says how far it came.
+priv fn go_ahead(fd: std.os.Fd, size: u64, at: u64, mut c: Cursor, mut ctx: Ctx) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
+    if at + 2u64 * PART > size || !one_a_line(fd, at) { return at }
+    let lanes: Vec<Lane> = []
+    let want: u64 = std.num.min(LANES, (size - at) / PART)
+    for _ in 0..want {
+        lanes.push(Lane { from: 0u64, to: 0u64, inp: std.bytes.Bytes.with_capacity(PART + PAST + 4096u64), out: std.bytes.Bytes.with_capacity(PART / 2u64), slots: make_slots(ctx.slots.len()), dup: make_dup_scratch(), start: 0u64, end: 0u64, line: 0u64, col: 1u64, whole: false, any: false, produced: false, truthy: false })
+    }
+    let done: u64 = at
+    let next: u64 = at
+    loop {
+        for i in 0..lanes.len() {
+            lanes[i].from = next
+            next = std.num.min(next + PART, size)
+            // no crumbs at the end
+            if size - next < PART / 2u64 { next = size }
+            lanes[i].to = next
+        }
+        let direct: DirectPlan = ctx.direct
+        let fmt: Format = ctx.fmt
+        let style: EmitStyle = ctx.style
+        std.tasks.par_for_chunks_mut(mut lanes, 1u64) { _i, mut mine =>
+            if mine[0].from < mine[0].to { run_lane(mut mine[0], fd, size, direct, fmt, style) }
+        }
+        for i in 0..lanes.len() {
+            if lanes[i].from >= lanes[i].to { continue }
+            // A part starts where the one before it ended, unless its bounds weren't found.
+            if lanes[i].start != done { ctx.behind += 1u64; return done }
+            write_ahead(mut ctx.out, lanes[i].out.view_of())?
+            if lanes[i].any { ctx.last_failed = false; c.bom = BOM_DONE }
+            if lanes[i].produced { ctx.any_result = true; ctx.result_true = lanes[i].truthy }
+            c.col = if lanes[i].line == 0u64 { c.col + lanes[i].col - 1u64 } else { lanes[i].col }
+            c.line += lanes[i].line
+            done = lanes[i].end
+            if !lanes[i].whole { ctx.behind += 1u64; return done }
+        }
+        if next >= size { return done }
+    }
+}

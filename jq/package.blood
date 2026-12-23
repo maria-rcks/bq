@@ -1,0 +1,11 @@
+/// Started as Anomaly's `apps/bjq` (MIT, github.com/anomalyco/blood at d5715270f6fe).
+Package {
+    name: "jq"
+    src: "."
+    entry: "jq.main"
+    deps: [
+        Dep { name: "original", allow_ffi: true }
+        Dep { name: "regex", source: .Blood, caps: [] }
+    ]
+    ffi: Ffi {}
+}

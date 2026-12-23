@@ -1,0 +1,43 @@
+/// Which calls this `jq` answers itself. It matches jq 1.7.1, as Debian builds it.
+/// Everything else becomes the original before any input is read.
+namespace jq
+
+priv fn covered(cfg: Cli) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    if !(cfg.show is .Run) || cfg.seq || !(cfg.input_mode is .Values) { return false }
+    if cfg.color || (!cfg.monochrome && std.sys.Stdio.is_tty(1)) { return false }
+    if !cfg.have_filter && !cfg.have_filter_file { return false }
+    // Of `-c`, `--tab` and `--indent`, jq keeps whichever comes last.
+    if cfg.compact && cfg.layout_given { return false }
+    if cfg.layout is .Spaces { width: 0u64 } { return false }
+    if cfg.have_filter_file {
+        let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.stat_follow_os(cfg.filter_path)?.kind) } catch { std.sys.IoError { .. } => .None }
+        if !(kind is .Some(.File)) { return false }
+    }
+    // These write messages in the middle of a run, between blocks of output.
+    let program: str = filter_text(cfg)?
+    if program.contains("debug") || program.contains("stderr") { return false }
+    // These can stop before the input ends, and the next program finds the rest.
+    if reads_stdin(cfg) {
+        if program.contains("input") || program.contains("halt") { return false }
+    }
+    // jq counts lines across all its files; one file, or standard input, is what nearly every call uses.
+    if cfg.files.len() > 1u64 { return false }
+    if cfg.files.len() == 1u64 {
+        if cfg.files[0] is .File { path } {
+            let ok: bool = try {
+                if !(std.sys.Fs.stat_follow_os(path)?.kind is .File) { return false }
+                let fd: std.os.Fd = std.sys.Fs.open_os(path, .Read)?
+                std.sys.Fs.close_quiet(move fd)
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+priv fn reads_stdin(cfg: Cli) -> bool {
+    if cfg.files.len() == 0u64 { return true }
+    for f in cfg.files { if f is .Stdin { return true } }
+    false
+}

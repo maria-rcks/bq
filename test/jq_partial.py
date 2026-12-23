@@ -1,0 +1,385 @@
+"""Filters that give some output and then fail, paths that are none, odd dates and odd patterns: OLD beside NEW.
+jq_partial.py OLD NEW"""
+import os, subprocess, sys
+OLD, NEW = [os.path.abspath(x) for x in sys.argv[1:3]]
+D = '{"a":{"b":2},"c":[1,"x"],"d":5}'
+F = r'''..["a","b"]
+.[]["a","b"]
+.[]["b"]
+.[].b
+(.a,.c,.d)["b"]
+(.a,.c)[("b",0)]
+[.a,.c,.d][] | .b
+.[("a","zz")][("b","c")]
+(.a,.d)["b"]?
+.a[("b","x")], .d[0]
+.[] | .["b"]
+(1,2,error("x"))
+[1,2,error("x")]
+(1,error("x"),2)|tostring
+{a:(1,error("x"))}
+{(("a","b",1)):1}
+{a:(1,2),b:(3,error("y"))}
+(1,2)+(3,error("z"))
+(1,error("z"))+(3,4)
+(1,2,"a")-1
+.[]|length|.+1
+(3,0)as $x|1/$x
+first(1,error("x"))
+limit(3;1,2,error("x"))
+range(0,1;3,"a")
+range(3)|if .==2 then error("q") else . end
+.c[]|.+1
+.c[]|tonumber
+.c|map(.+1)
+(.c[0:1],.d[0:1])
+.c[(0,1,"a")]
+.c[("a",0)]
+.a|(.b,.b.c)
+"\(1,2)\(3,error("w"))"
+@json "\(1,error("w"))"
+.c|(.[0],.[1])|-.
+-(.c[])
+(.c[]|numbers),(.d|keys)
+.c[]|ascii_downcase
+.c|.[]|=(.+1)
+(1,2)|try error("x") catch .
+[.[]|try .b catch "no"]
+.d|(1,.[])
+getpath(["a","b"],["d","b"])
+(.a,.d)|has("b")
+.c|join(",",1)
+split("a","b")
+.c[]|test("x")
+("ab",1)|test("a")
+("a,b",1)|split(",")
+(1,"x")|. as [$a]|$a
+.[]as [$a]|$a
+.[]as {b:$a}|$a
+.a as {("b","c"):$x}|$x
+to_entries[]|.value.b
+.c|.[1:][0].x
+def f(x): x,x; f(1,error("k"))
+def f($x): $x; f(1,error("k"))
+reduce (1,error("k")) as $x (0;.+$x)
+foreach (1,2,error("k")) as $x (0;.+$x)
+foreach (1,2,3) as $x (0;.+$x;if .==3 then error("k") else . end)
+label $f|1,break $f,2
+(.d,.c)|.[0]
+.["c","d"][0]
+.["d","c"][0]
+input
+1,input
+(1,2)as $x|(3,error("m"))
+[limit(2;1,2,error("x"))]
+until(.>3;error("x"))
+.a.b,.a.b.c
+if (true,error("i")) then 1 else 2 end
+if (false,true) then 1 else error("e") end
+(true,error("i")) and true
+(false,error("i")) or true
+(null,error("i"))//5
+(null,1,error("i"))//5
+(error("i"),1)//5
+[1,null,2]|(.[]//error("u"))
+.a["b","c"]|=5
+.c|del(.[0,1,"a"])
+.c|(.[5]="x"),(.["q"]=1)
+.[]|=empty
+$ENV|type,error("v")
+splits("a")
+"a1b"|[splits("1")],error
+("x"|error)?,2
+(1,2|error)?
+[.[]|(1/0)?]
+path(.a and .b)
+path(.a or .c)
+del(.a or .c)
+del(.a and .d)
+path(.a|.b and .c)
+[paths(.a? and true)]
+path(.a // .c)
+path(if .a and .d then .a else .c end)
+path(select(.a and .d)|.a)
+.a|=(.b and 1)
+(.a|select(.b and true)|.b)=9
+(if .a and .d then .a else .c end)=1
+to_entries|map(select(.key and .value))|length
+path(first(.a,.c))
+path(.a+1)
+path(-.a)
+path(.a==1)
+pick(.a and .b)
+limit(1;.a and .c)|=3
+path(any)
+path(not)
+path(.a|not)
+(.a|not)=1
+(.a==1)=1
+(.d+1)=1
+(-.d)|=1
+path(1)
+path(.[0:1])
+path(.c[0:1])
+path(getpath(["a","x"]))
+path(error)
+path(empty)
+path(.a?)
+path(..)
+. |ltrimstr(1)|=5
+(.a|ltrimstr("x"))|=5
+(.c[1]|ltrimstr("q"))|=5
+(.c[1]|ltrimstr("x"))|=5
+(.c[1]|rtrimstr("q"))|=5
+(.c[1]|tostring)|=5
+(.d|tonumber)|=6
+(.d|floor)|=6
+(.d|ceil)|=6
+(.d|round)|=6
+(.d|fabs)|=6
+(.d|sqrt)|=6
+(.d+0)|=6
+(.d+null)|=6
+(null+.d)|=6
+(.d*1)|=6
+(.a+null)|=6
+(.a+{})|=6
+(.a*{})|=6
+(.c+[])|=6
+(.c-[])|=6
+(.c|sort)|=6
+(.c|flatten)|=6
+(.c|unique)|=6
+(.c|map(.))|=6
+(.c|add)|=6
+(.c[0:])|=[6]
+(.a|with_entries(.))|=6
+(.a|del(.x))|=6
+(.a|delpaths([]))|=6
+(.a|setpath([];.))|=6
+(.a|setpath(["b"];2))|=6
+(.c|tojson|fromjson)|=6
+(.c[1]|ascii_downcase)|=6
+(.c[1]|@text)|=6
+(.c[1]|explode|implode)|=6
+(.a|to_entries|from_entries)|=6
+(.c[1]|"\(.)")|=6
+(.c|join(","))|=6
+(.a|.)|=6
+(.a|if true then . else 1 end)|=6
+(.a|try . catch 1)|=6
+(.a|[.]|.[0])|=6
+(.a|[.][0])|=6
+(.a as $x|$x)|=6
+(.a as $x|.a)|=6
+(.a|first(.))|=6
+(.a|limit(1;.))|=6
+(.a|until(true;.))|=6
+(.a|reduce 1 as $i (.;.))|=6
+(.a|reduce 1 as $i (.;.b))|=6
+(.a|foreach 1 as $i (.;.;.))|=6
+(.a|recurse)|=6
+(.a|walk(.))|=6
+(.a|env|.x)|=6
+(.a|input_line_number)|=6
+(.a|type)|=6
+(.c|min)|=6
+(.c|max)|=6
+(.c|last)|=6
+(.c|first)|=6
+(.c|nth(0))|=6
+(.c|reverse)|=6
+(.c|to_entries)|=6
+(.c|any)|=6
+(.c|contains([]))|=6
+(.a|getpath([]))|=6
+(.a|getpath(["b"]))|=6
+(.a|select(true))|=6
+(.a|empty)|=6
+(.c|.[1:]|.[0])|=6
+(.d|-(-.))|=6
+(.d,.a|values)|=6
+(.c|transpose?)|=6
+(.a|error?)|=6
+.
+.
+[1:]
+.a . [0:1]
+.c . [0]
+[nth(0;1,2,3,4)]
+[nth(1;1,2,3,4)]
+[nth(0.5;1,2,3,4)]
+[nth(1.5;1,2,3,4)]
+[nth(2.000001;1,2,3,4)]
+[nth(1e-20;1,2,3,4)]
+[nth(1e-7;1,2,3,4)]
+[nth(3.9;1,2,3,4)]
+[nth(4;1,2,3,4)]
+[nth(1e17;1,2,3,4)]
+[nth(-1;1,2,3,4)]
+[nth(-0.5;1,2,3,4)]
+[nth(nan;1,2,3,4)]
+[nth(null;1,2,3,4)]
+[nth("a";1,2,3,4)]
+[nth(true;1,2,3,4)]
+[nth([];1,2,3,4)]
+[nth(0,1;1,2,3,4)]
+[nth(1.5,0.5;1,2,3,4)]
+[limit(0;1,2,3,4)]
+[limit(1;1,2,3,4)]
+[limit(0.5;1,2,3,4)]
+[limit(1.5;1,2,3,4)]
+[limit(2.000001;1,2,3,4)]
+[limit(1e-20;1,2,3,4)]
+[limit(1e-7;1,2,3,4)]
+[limit(3.9;1,2,3,4)]
+[limit(4;1,2,3,4)]
+[limit(1e17;1,2,3,4)]
+[limit(-1;1,2,3,4)]
+[limit(-0.5;1,2,3,4)]
+[limit(nan;1,2,3,4)]
+[limit(null;1,2,3,4)]
+[limit("a";1,2,3,4)]
+[limit(true;1,2,3,4)]
+[limit([];1,2,3,4)]
+[limit(0,1;1,2,3,4)]
+[limit(1.5,0.5;1,2,3,4)]
+debug
+.a|debug
+[.c[]|debug]
+debug("x")
+stderr
+.a|stderr|.b
+1|until((.>3,.>9);.+1)
+[1|until(.>3;.+1)]
+1|until(.>3,error("c");.+1)
+1|while(.<3,.<5;.+1)
+1|[while(.<4;.+1)]
+1|while(.<4;.+1,.+2)
+1|until(.>4;.+1,error("n"))
+1|while(.<3;if .==2 then error("w") else .+1 end)
+"b" as $k|..[$k]
+"b" as $k|.[][$k]
+"b" as $k|(.a,.c)[$k]
+"b" as $k|.a[$k]
+"b" as $k|[.a][][$k]
+0 as $k|.[]|.[$k]
+.[][.d]
+.c[.c[0]]
+"a" as $k|.[$k:]
+1 as $k|.c[$k:]
+1 as $k|(.c,.d)[$k:]
+.c[(0,"a"):]
+.c[:(1,"a")]
+.[][0:1]
+.[][(0,1):]
+.? as $x|$x
+..? as $x|$x
+.a? as $x|$x
+.[]? as $x|$x
+. as $x|$x
+.. as $x|$x
+.a?.b? as $x|$x
+.[] [] ?
+.[][]?
+.[] ?
+.d [] ?
+.d[]	?
+.d . a ?
+.d.a ?
+.d .a?
+.d ["a"] ?
+.d[0:1] ?
+.d [ 0 : 1 ]?
+..?
+.. ?
+. ?
+.a ? .b
+.d ? // 1
+.d?//1
+.d ?//1
+.d."a" ?
+.d."a"?
+.d|.[] ?
+.d as [$x] | $x
+{a:1} . a
+[1] [0]
+"ab" [0:1]
+(.d) [] ?
+.c [ 0 ]
+.c[]  .x ?
+.[ "a" ] . b
+"2015-3-5T1:2:3Z"|fromdate
+"2015-03- 05T23:51:47Z"|fromdate
+" 2015-03-05T23:51:47Z"|fromdate
+"2015-03-05T23:51:47Z "|fromdate
+"2015-03-05T23:51:47Zx"|fromdate
+"2015 -03-05T23:51:47Z"|fromdate
+"2015-03-05T23:51:61Z"|fromdate
+"2015-03-05T23:51:62Z"|fromdate
+"2015-02-31T23:51:47Z"|fromdate
+"2015-00-05T23:51:47Z"|fromdate
+"15-03-05T23:51:47Z"|fromdate
+"0015-03-05T23:51:47Z"|fromdate
+"2015-03-05T24:51:47Z"|fromdate
+"2015-03-05T23:51:47z"|fromdate
+"2015-03-05t23:51:47Z"|fromdate
+"20150-03-05T23:51:47Z"|fromdate
+"2015-03-05T23:51:47Z\n"|fromdate
+"1969-12-31T23:59:59Z"|fromdate
+"0000-01-01T00:00:00Z"|fromdate
+"9999-12-31T23:59:60Z"|fromdate
+"2015-003-05T23:51:47Z"|fromdate
+"2015-03-05T23:51:47.5Z"|fromdate
+"2015-03-05 23:51:47Z"|fromdate
+"2015-03-05T  3:51:47Z"|fromdate
+"2015-03-05T23:51:47Z  x"|fromdate
+""|fromdate
+"aB-b[1]x"|[match("[a--z]";"g").string]
+"aB-b[1]x"|[match("[]a]";"g").string]
+"aB-b[1]x"|[match("[^]a]";"g").string]
+"aB-b[1]x"|[match("[a&&b]";"g").string]
+"aB-b[1]x"|[match("[[a]b]";"g").string]
+"aB-b[1]x"|[match("[[:alpha:]]";"g").string]
+"aB-b[1]x"|[match("[a";"g").string]
+"aB-b[1]x"|[match("a)";"g").string]
+"aB-b[1]x"|[match("(a";"g").string]
+"aB-b[1]x"|[match("(?<x>a)";"g").string]
+"aB-b[1]x"|[match("(?<1x>a)";"g").string]
+"aB-b[1]x"|[match("(?<x-y>a)";"g").string]
+"aB-b[1]x"|[match("(?<>a)";"g").string]
+"aB-b[1]x"|[match("*a";"g").string]
+"aB-b[1]x"|[match("a{2,1}";"g").string]
+"aB-b[1]x"|[match("a{1,}";"g").string]
+"aB-b[1]x"|[match("a{";"g").string]
+"aB-b[1]x"|[match("[z-a]";"g").string]
+"aB-b[1]x"|[match("\q";"g").string]
+"aB-b[1]x"|[match("a**";"g").string]
+"aB-b[1]x"|[match("a++";"g").string]
+"aB-b[1]x"|[match("(?i)b";"g").string]
+"aB-b[1]x"|[match("(?<x>a)\k<x>";"g").string]
+"aB-b[1]x"|[match("\1";"g").string]
+"aB-b[1]x"|[match("(?#c)a";"g").string]
+"aB-b[1]x"|[match("[\w-]";"g").string]
+"aB-b[1]x"|[match("[a-]";"g").string]
+"aB-b[1]x"|[match("[-a]";"g").string]
+"aB-b[1]x"|[match("x|";"g").string]
+"aB-b[1]x"|[match("|x";"g").string]
+"aB-b[1]x"|[match("()";"g").string]
+"aB-b[1]x"|[match("a{,2}";"g").string]
+"aB-b[1]x"|[match("(?=x)";"g").string]
+"aB-b[1]x"|[match("(?<!a)B";"g").string]'''.split("\n")
+bad = 0
+for f in F:
+    x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", f], executable=b, input=D.encode(), capture_output=True) for b in (OLD, NEW)))
+    if x != y: bad += 1; print("DIFFERENT", f, "\n   old", *x, "\n   new", *y)
+# one odd byte in a file large enough for several cores
+import tempfile
+P = tempfile.mktemp(); row = b'{"id":7,"name":"some text","n":{"x":1}}\n'; many = row * 40000
+for odd in (b'{"id":8,"name":"del \x7f"}\n', b'{"id":8,"na\x7fme":1}\n', b'{"id":8,"name":"\\ud800"}\n', b'{"id":8,\x7f"name":1}\n', b'{"id":8,"name":"\xff"}\n', b'{"id":8,"name":"\x01"}\n', b'{"id":8,"id":9}\n', b'nan\n', b'{"id":8}{"id":9}\n'):
+    for at in (0, 13000, 29999, 40000):
+        with open(P, "wb") as f: f.write(many[: at * len(row)] + odd + many[at * len(row):])
+        for g in (".name", ".", "select(.id>7)"):
+            x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", g, P], executable=b, capture_output=True) for b in (OLD, NEW))); F.append(g)
+            if x != y: bad += 1; print("DIFFERENT", odd, at, g, x[0], y[0], len(x[1]), len(y[1]), x[2][:100], y[2][:100])
+os.unlink(P); print("filters", len(F), "different", bad); sys.exit(bad > 0)

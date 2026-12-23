@@ -1,0 +1,6 @@
+/// Becoming the original tool, and the system calls every tool here needs.
+Package {
+    name: "original"
+    src: "."
+    ffi: Ffi { symbols: ["execv", "lseek", "fcntl", "isatty", "fstat", "lstat", "mkostemp", "fchown", "fchmod", "llistxattr", "geteuid", "unlink", "rename", "read", "write", "close", "dup", "dup2", "open", "pipe2", "fork", "memfd_create", "_exit", "waitpid", "poll", "getpid", "getppid", "kill", "signal", "prctl", "bt_find", "bt_when_empty", "bt_half_made"] }
+}
