@@ -17,7 +17,7 @@ def load(p):
         T.append((prog,inp,out))
     return T
 def run(b,a,i):
-    try: p=subprocess.run([b]+(['-L',root+'/tests/modules'] if any(re.search(r'\b(import|include|modulemeta|get_search_list)\b',x) for x in a) else [])+a,input=i,capture_output=True,timeout=20,cwd=root,env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'}); return p.returncode,p.stdout,p.stderr
+    try: p=subprocess.run([b]+(['-L',root+'/tests/modules'] if any(re.search(r'\b(import|include|modulemeta|get_search_list)\b',x) for x in a) else [])+a,input=i,capture_output=True,timeout=20,cwd=root,env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','HOME':'/x'}); return p.returncode,p.stdout,p.stderr
     except (subprocess.TimeoutExpired,ValueError): return 'X',b'',b''
 def ok(b,t):
     prog,inp,want=t

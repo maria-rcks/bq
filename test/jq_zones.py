@@ -7,7 +7,7 @@ Z = [z for z in Z if not z.startswith(("right/", "posix/"))] + ["", None, ":Euro
 T = [y * 31556952 + k * 7889238 - 62167219200 + 86400 * 20 for y in range(1950, 2041) for k in range(4)] + [-3000000000, -2.5, -2, -1, 0, 0.5, 4000000000]
 F = ["localtime", "localtime|mktime", 'strflocaltime("%Z")', 'strflocaltime("%s %H")', 'strftime("%Z %s")', 'strftime("%Y-%m-%dT%H:%M:%SZ %j %a %U")', "gmtime|mktime", "todate", 'gmtime|strflocaltime("%Z %c")', '(localtime|empty),(gmtime|strftime("%Z"))', 'strftime("%-s"),strftime("%EZ")', '"%Z" as $f|strftime($f)', 'strftime("%%Z %%s")', "gmtime|todate"]
 def go(p, z, f):
-    e = {"PATH": "/usr/bin:/bin"}
+    e = {"PATH": "/usr/bin:/bin", "HOME": "/x"}
     if z is not None: e["TZ"] = z
     q = subprocess.run(["jq", "-c", ".[]|" + f], executable=p, input=str(T).encode(), capture_output=True, env=e); return q.returncode, q.stdout, q.stderr
 with cf.ThreadPoolExecutor(14) as x: bad = [j for j, same in zip([(z, f) for z in Z for f in F], x.map(lambda j: go(OLD, *j) == go(NEW, *j), [(z, f) for z in Z for f in F])) if not same]

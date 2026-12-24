@@ -17,7 +17,7 @@ def text(r):
     if r.random() < .06: i = r.randrange(len(b)); b = b[:i] + r.choice([b"\xff", b"\xed\xa0\x80", b"\0", b"\x7f"]) + b[i:]
     return b"\xef\xbb\xbf" + b if r.random() < .05 else b
 def call(b, a, d, stdin):
-    try: p = subprocess.run(["jq"] + a, executable=b, cwd=d, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}, stdin=open(d + "/" + stdin, "rb") if stdin else subprocess.DEVNULL, capture_output=True, timeout=60)
+    try: p = subprocess.run(["jq"] + a, executable=b, cwd=d, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "HOME": "/x"}, stdin=open(d + "/" + stdin, "rb") if stdin else subprocess.DEVNULL, capture_output=True, timeout=60)
     except subprocess.TimeoutExpired: return "timeout", b"", b""
     return p.returncode, p.stdout, p.stderr
 def child(w, q):

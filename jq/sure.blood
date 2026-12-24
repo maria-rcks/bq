@@ -789,30 +789,50 @@ priv fn surely_text(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
     }
 }
 
-/// Whether `v` may hold a `nan` outside of a longer word. In a text it means nothing, but that isn't looked at: saying yes too often
+/// Whether `v` may hold something whose place among other numbers is jq's own: `nan`, `Infinity`, and numbers
+/// that are or could be beyond the range of a double, which jq compares by their digits with each other but
+/// not with `Infinity`. In a text none of it means anything, but that isn't looked at: saying yes too often
 /// only costs time.
-priv fn may_hold_nan(v: [u8]) -> bool {
+priv fn may_hold_odd_number(v: [u8]) -> bool {
     let i: u64 = 0u64
     loop {
+        // Both words have an `n` in them.
         i = std.bytes.find_byte2(v, i, v.len, 'n', 'N')
         if i >= v.len { break }
-        let before: u8 = if i > 0u64 { v[i - 1u64] } else { 0u8 }
-        let a: u8 = at_or_zero(v, i + 1u64)
-        let n: u8 = at_or_zero(v, i + 2u64)
-        let part: bool = letter(before) && before != 's' && before != 'S' && before != '_'
-        if !part && (a == 'a' || a == 'A') && (n == 'n' || n == 'N') && !(letter(at_or_zero(v, i + 3u64)) && at_or_zero(v, i + 3u64) != '_') { return true }
+        if (word_at(v, i, "nan") && (i == 0u64 || !starts_word(v[i - 1u64]))) || (i > 0u64 && (word_at(v, i - 1u64, "inf") || word_at(v, i - 1u64, "infinity")) && (i == 1u64 || !starts_word(v[i - 2u64]))) { return true }
         i += 1u64
+    }
+    let run: u64 = 0u64
+    for k in 0u64..v.len {
+        if digit(v[k]) { run += 1u64; if run >= 300u64 { return true }; continue }
+        if (v[k] == 'e' || v[k] == 'E') && run > 0u64 {
+            let sign: u8 = at_or_zero(v, k + 1u64)
+            let from: u64 = if sign == '+' || sign == '-' { k + 2u64 } else { k + 1u64 }
+            if digit(at_or_zero(v, from)) && digit(at_or_zero(v, from + 1u64)) && digit(at_or_zero(v, from + 2u64)) { return true }
+        }
+        if v[k] != '.' { run = 0u64 }
     }
     false
 }
 
+/// A letter that makes what follows a part of a longer word. jq also reads `snan`.
+priv fn starts_word(c: u8) -> bool { letter(c) && c != 's' && c != 'S' && c != '_' }
+
+/// Whether `word` stands at `at`, in large or small letters, with no letter behind it.
+priv fn word_at(v: [u8], at: u64, word: str) -> bool {
+    let w: [u8] = word
+    for k in 0u64..w.len { if (at_or_zero(v, at + k) | 32u8) != w[k] { return false } }
+    let after: u8 = at_or_zero(v, at + w.len)
+    !letter(after) || after == '_'
+}
+
 /// How much of the input is looked at together, and how much of it once more with what follows.
 priv const LOOKED_AT: u64 = 1_048_576u64
-priv const AGAIN: u64 = 8u64
+priv const AGAIN: u64 = 400u64
 
-/// Looks through the whole input for a `nan` before anything is done with it. True as well when that can't
+/// Looks through the whole input for such numbers before anything is done with it. True as well when that can't
 /// be done: a pipe can only be read once, and waiting for its end could mean waiting for ever.
-priv fn input_may_hold_nan(files: Vec<Input>) -> bool needs { std.sys.Fs, original.HostSys } {
+priv fn input_may_hold_odd_number(files: Vec<Input>) -> bool needs { std.sys.Fs, original.HostSys } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     if files.len() > 0u64 {
         let .File { path } = files[0] else { return true }
@@ -823,7 +843,7 @@ priv fn input_may_hold_nan(files: Vec<Input>) -> bool needs { std.sys.Fs, origin
                 let n: u64 = std.sys.Fs.read_at(handle, at, LOOKED_AT, mut buf)?
                 if n == 0u64 { break false }
                 at += n
-                if may_hold_nan(buf.view_of()) { break true }
+                if may_hold_odd_number(buf.view_of()) { break true }
                 if buf.len() > AGAIN { buf.consume(buf.len() - AGAIN) }
             }
         } catch { std.sys.IoError { .. } => true }
@@ -838,7 +858,7 @@ priv fn input_may_hold_nan(files: Vec<Input>) -> bool needs { std.sys.Fs, origin
             let n: i64 = original.HostSys.read(0i32, mut buf.slice_mut(was, was + LOOKED_AT), LOOKED_AT)?
             buf.truncate(was + n.to_u64())
             if n == 0i64 { break false }
-            if may_hold_nan(buf.view_of()) { break true }
+            if may_hold_odd_number(buf.view_of()) { break true }
             if buf.len() > AGAIN { buf.consume(buf.len() - AGAIN) }
         }
     } catch { std.os.Errno { .. } => true }
