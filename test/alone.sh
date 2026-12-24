@@ -29,5 +29,8 @@ for t in "$@"; do
   printf '#!/bin/sh\n# %s is not used here\nexec %s "$@"\n' "$d/$t" "$w/real-$t" > /usr/bin/$t; chmod 755 /usr/bin/$t; found "a script around the original" $R "$d/$t" "${call[@]}"
   cp "$d/$t" /usr/bin/$t; found "the wish is the original" env $V="$w/real-$t" $R "$d/$t" "${call[@]}"
   rm /usr/bin/$t; cp "$w/real-$t" /usr/bin/$t
+  # as little address space as the original gets along with
+  case $t in sed) less=(s/1/2/) ;; jq) less=(-c .) ;; gzip) less=(-c) ;; tar) less=(-tf "$w/little.tar") ;; esac; tar -cf "$w/little.tar" -C / etc/hostname
+  for mb in 4 5 6 7 8 9 10 12 16; do a=$(ulimit -c 0; ulimit -v $((mb * 1024)); echo 1 | "$w/real-$t" "${less[@]}" 2> /dev/null | md5sum; exit ${PIPESTATUS[1]}); x=$?; b=$(ulimit -c 0; ulimit -v $((mb * 1024)); echo 1 | "$d/$t" "${less[@]}" 2> /dev/null | md5sum; exit ${PIPESTATUS[1]}); y=$?; [ $x != 0 ] || [ "$a$x" = "$b$y" ] || no "$t with $mb MB of address space: exit $y"; done
 done
 echo "alone: $# tools, wrong $bad"; rm -rf "$w"; exit $((bad > 0))

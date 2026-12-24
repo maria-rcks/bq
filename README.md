@@ -38,6 +38,7 @@ These always go to the original:
 - `def`, `reduce`, `foreach`, `try`, `label`, `?//`, comments, dates, `input`, `halt`, and any function that isn't in the list
 - operators and arguments that get several values at once, where jq's order decides which error is seen
 - comparing two arrays or objects that could both come from the same place in the input
+- sorting, grouping, `unique`, `min`, `max` and comparing two values from the input, when the input is a pipe or has a `nan` in it
 - every other option, `-s` and `-R` among them, and every call when there is a `~/.jq`
 - everything on macOS
 

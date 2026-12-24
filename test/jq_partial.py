@@ -390,6 +390,23 @@ split([];empty)
 [[nan]]|. - .
 [[nan]]|. as $x|. == $x
 [[nan]]|IN(..)
+[[nan]]|[.[0],.[0]]|unique
+[[nan]]|.+.|unique
+[[nan]]|[.,.]|unique
+[[nan]]|[.[],.[]]|unique
+[[nan]]|[.[0],.[0]]|group_by(.)|length
+[[nan]]|[.[0],.[0]]|unique_by(.)
+[[nan]]|[..]|map(.[0]?)|unique
+[[nan]]|{a:.,b:.}|.a==.b
+[[nan]]|{a:.,b:.}|[.[]]|unique
+[[nan]]|. as $x|[.,$x]|unique
+[[nan]]|[limit(3;.[],.[])]|unique
+[[nan]]|{a:.}|.b=.a|[.[]]|unique
+[[nan]]|unique
+[{"a":[nan]},{"a":[nan]}]|map(.a)|unique
+[{"a":[nan],"v":1},{"a":[nan],"v":2}]|group_by(.a)
+[{"a":nan,"v":1},{"a":nan,"v":2},{"a":1,"v":3}]|sort_by(.a)
+[{"a":nan,"v":1},{"a":nan,"v":2},{"a":1,"v":3}]|[min_by(.a),max_by(.a)]
 {([]):1}
 1/0
 -1*2
@@ -430,6 +447,13 @@ for text in ("{", "def f: 1", "def length: 7;"):
     open(home + "/.jq", "w").write(text); x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", "length"], executable=b, input=D.encode(), capture_output=True, env=os.environ | {"HOME": home}) for b in (OLD, NEW))); F.append(text)
     if x != y: bad += 1; print("DIFFERENT with ~/.jq", text, x, y)
 shutil.rmtree(home)
+# `nan` in all its spellings, in a file, a pipe and a file as standard input, under everything that weighs values
+for t in (b"[[nan],[nan]]", b"[NaN,1,nan]", b'[{"a":nan,"v":1},{"a":nan,"v":2},{"a":1}]', b"[[-nan],[nan1]]", b"nan", b'["nan","banana"]', b"[1e1000,-1e1000]", b"[1e308,1e308,-1e308,-1e308]", b" " * 1048575 + b"[[nan],[nan]]", b" " * 1048570 + b"[[nan],[nan]]"):
+    open(P, "wb").write(t)
+    for f in ("unique", "[.[],.[]]|unique", ".+.|unique", "[.,.]|unique", "sort", "sort_by(.a?)", "group_by(.)|length", "[min,max]", "map(.<1)", "map(.==.)", ".[0]==.[1]", "[.[0]<.[1],.[0]>=.[1]]", "[add]|unique", "{a:.,b:.}|.a==.b", "map(.a?)|unique", "[.[]|.v?]|sort"):
+        for how in ("name", "stdin", "pipe"):
+            x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", f, *([P] if how == "name" else [])], executable=b, capture_output=True, **({"input": t} if how == "pipe" else {"stdin": open(P, "rb")})) for b in (OLD, NEW))); F.append(f)
+            if x != y: bad += 1; print("DIFFERENT", t[-40:], f, how, x, y)
 # input that breaks off or runs together, in every way three signs can
 import itertools
 for t in ("".join(p) for k in (1, 2, 3) for p in itertools.product('1n"{}[], \n', repeat=k)):

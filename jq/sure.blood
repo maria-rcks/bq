@@ -365,6 +365,13 @@ priv fn one_place(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
 /// it: `.[:2] == .[-2:]` is true for any array, and `. == .` even with a `nan` inside. So whatever asks
 /// whether arrays or objects are equal has to have a side that can't come from the input.
 priv fn plainly_evaluated(nodes: Vec<Node>, vars: Vec<Var>, flow: Vec<Flow>) -> bool {
+    if weighs_values(nodes, vars) {
+        // A `nan` could come out of these.
+        for node in nodes {
+            if node is .Binary { op: .Sub | .Mul | .Div | .Mod, .. } || node is .Assign { op: .Sub | .Mul | .Div | .Mod, .. } || node is .Call { op: .Sqrt | .Tonumber, .. } { return false }
+            if node is .Var { index } { if !plain_var(vars[index].value) { return false } }
+        }
+    }
     let cuts: bool = false
     for node in nodes { if node is .Slice | .DynSlice { cuts = true } }
     for node in nodes {
@@ -730,4 +737,115 @@ priv fn fails_late(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
         .Try { body, .. } => fails_late(nodes, body, next),
         _ => false,
     }
+}
+
+/// Whether the filter compares, sorts, groups or removes doubles in a way that a `nan` could decide. jq has
+/// its own ideas there: a `nan` is less than itself, but the piece of memory it is in equals itself. A
+/// comparison with something written out, a text or a length doesn't count, because there both agree.
+priv fn weighs_values(nodes: Vec<Node>, vars: Vec<Var>) -> bool {
+    for node in nodes {
+        match node {
+            .Binary { op: .Eq | .Ne | .Lt | .Le | .Gt | .Ge, left, right } => if !never_nan(nodes, vars, left, 0u64) && !never_nan(nodes, vars, right, 0u64) { return true },
+            .Call { op: .Unique | .UniqueBy | .GroupBy | .Sort | .SortBy | .Min | .MinBy | .Max | .MaxBy, .. } => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Whether `id` is a single thing, neither array nor object, and no `nan`.
+priv fn never_nan(nodes: Vec<Node>, vars: Vec<Var>, id: NodeId, depth: u64) -> bool {
+    if depth > 200u64 { return false }
+    match nodes[id.raw] {
+        .Literal { value } => !(value is .List { .. } || value is .Object),
+        .Var { index } => plain_var(vars[index].value),
+        .Pipe { right, .. } => never_nan(nodes, vars, right, depth + 1u64),
+        .Call { op, .. } => op is .Length | .Utf8bytelength | .Tostring | .Tojson | .Type | .Not | .AsciiDowncase | .AsciiUpcase | .Has | .Contains | .Inside | .Startswith | .Endswith | .Any | .All | .InStream | .Join,
+        _ => false,
+    }
+}
+
+/// A value from the command line that is a text, a truth value or a number made of digits.
+priv fn plain_var(value: Value) -> bool {
+    match value {
+        .Str { .. } | .Bool { .. } | .Null => true,
+        .Number { value: n } => { let text: [u8] = n.text; for c in text { if !digit(c) && c != '-' && c != '.' { return false } }; text.len < 16u64 },
+        _ => false,
+    }
+}
+
+/// Whether numbers are added, so that very large ones could end up as `nan`.
+priv fn adds_up(nodes: Vec<Node>) -> bool {
+    for node in nodes { if node is .Binary { op: .Add, .. } || node is .Call { op: .Add, .. } || node is .Assign { op: .Add, .. } { return true } }
+    false
+}
+
+/// Whether `v` may hold a `nan` outside of a longer word, or, where that matters, a number of 300 digits or
+/// with an exponent of three. In a text it means nothing, but that isn't looked at: saying yes too often
+/// only costs time.
+priv fn may_hold_nan(v: [u8], large: bool) -> bool {
+    let i: u64 = 0u64
+    loop {
+        i = std.bytes.find_byte2(v, i, v.len, 'n', 'N')
+        if i >= v.len { break }
+        let before: u8 = if i > 0u64 { v[i - 1u64] } else { 0u8 }
+        let a: u8 = at_or_zero(v, i + 1u64)
+        let n: u8 = at_or_zero(v, i + 2u64)
+        let part: bool = letter(before) && before != 's' && before != 'S' && before != '_'
+        if !part && (a == 'a' || a == 'A') && (n == 'n' || n == 'N') && !(letter(at_or_zero(v, i + 3u64)) && at_or_zero(v, i + 3u64) != '_') { return true }
+        i += 1u64
+    }
+    if !large { return false }
+    let run: u64 = 0u64
+    for k in 0u64..v.len {
+        if digit(v[k]) { run += 1u64; if run >= 300u64 { return true } } else {
+            if (v[k] == 'e' || v[k] == 'E') && run > 0u64 {
+                let from: u64 = if at_or_zero(v, k + 1u64) == '+' { k + 2u64 } else { k + 1u64 }
+                if digit(at_or_zero(v, from)) && digit(at_or_zero(v, from + 1u64)) && digit(at_or_zero(v, from + 2u64)) { return true }
+            }
+            if v[k] != '.' { run = 0u64 }
+        }
+    }
+    false
+}
+
+/// How much of the input is looked at together, and how much of it once more with what follows.
+priv const LOOKED_AT: u64 = 1_048_576u64
+priv const AGAIN: u64 = 400u64
+
+/// Looks through the whole input for a `nan` before anything is done with it. True as well when that can't
+/// be done: a pipe can only be read once, and waiting for its end could mean waiting for ever.
+priv fn input_may_hold_nan(files: Vec<Input>, large: bool) -> bool needs { std.sys.Fs, original.HostSys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if files.len() > 0u64 {
+        let .File { path } = files[0] else { return true }
+        let handle: std.os.Fd = try { std.sys.Fs.open_os(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return true }
+        let at: u64 = 0u64
+        let found: bool = try {
+            loop {
+                let n: u64 = std.sys.Fs.read_at(handle, at, LOOKED_AT, mut buf)?
+                if n == 0u64 { break false }
+                at += n
+                if may_hold_nan(buf.view_of(), large) { break true }
+                if buf.len() > AGAIN { buf.consume(buf.len() - AGAIN) }
+            }
+        } catch { std.sys.IoError { .. } => true }
+        std.sys.Fs.close_quiet(move handle)
+        return found
+    }
+    let start: i64 = try { original.HostSys.lseek(0i32, 0i64, 1i32)? } catch { std.os.Errno { .. } => return true }
+    let found: bool = try {
+        loop {
+            let was: u64 = buf.len()
+            buf.resize(was + LOOKED_AT, 0u8)
+            let n: i64 = original.HostSys.read(0i32, mut buf.slice_mut(was, was + LOOKED_AT), LOOKED_AT)?
+            buf.truncate(was + n.to_u64())
+            if n == 0i64 { break false }
+            if may_hold_nan(buf.view_of(), large) { break true }
+            if buf.len() > AGAIN { buf.consume(buf.len() - AGAIN) }
+        }
+    } catch { std.os.Errno { .. } => true }
+    // The original, or the reading proper, begins where this did.
+    let back: bool = try { original.HostSys.lseek(0i32, start, 0i32)? == start } catch { std.os.Errno { .. } => false }
+    found || !back
 }

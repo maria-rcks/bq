@@ -2,8 +2,10 @@
    same mark. Taken in parts from bproc's build/start.c (MIT). */
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -90,3 +92,18 @@ int bt_find(const char *name, const char *wish, char *path, unsigned long room) 
     }
     return 0;
 }
+
+#ifdef EARLY
+/* With little address space the original takes over before Blood's runtime asks for its first 2 MB, which
+   alone would end the program. EARLY is the tool's name and WISH the variable that names its original. The
+   arguments lie right before the environment, with their count in front. */
+__attribute__((constructor)) static void little_room(void) {
+    struct rlimit r; static char path[4096];
+    if (getrlimit(RLIMIT_AS, &r) || r.rlim_cur >= (rlim_t)1 << 30 || !environ) return;
+    const char *wish = getenv(WISH);
+    if (!bt_find(EARLY, wish ? wish : "", path, sizeof path)) return;
+    char **end = environ - 1; long n = 0;
+    while (n < 1000000 && ((long *)end)[-1 - n] != n) n++;
+    if (n && n < 1000000) execv(path, end - n);
+}
+#endif

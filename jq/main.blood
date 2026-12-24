@@ -500,6 +500,7 @@ priv fn run_cfg(move cfg: Cli, stack_bytes: u64) -> u8 needs { std.sys.Fs, std.s
         bound.push(Var { name: vars[i].name.clone(), value: vars[i].value.clone() })
     }
     let ast: Ast = command_program(move text, move bound, move cfg.libraries, stack_bytes)?
+    if !null_input_flag && weighs_values(ast.nodes, ast.vars) && input_may_hold_nan(files, adds_up(ast.nodes)) { fail compile("a nan may decide this") }
     if cfg.have_filter_file {
         let resolved = module_path(cfg.filter_path)
         ast.program_origin = if resolved.parent() is .Some(bytes) { std.path.OsPath.from_bytes(bytes).display_safe() } else { "." }
