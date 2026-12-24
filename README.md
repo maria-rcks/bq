@@ -39,6 +39,7 @@ These always go to the original:
 - operators and arguments that get several values at once, where jq's order decides which error is seen
 - comparing two arrays or objects that could both come from the same place in the input
 - sorting, grouping, `unique`, `min`, `max` and comparing two values from the input, when the input is a pipe or has a `nan` in it
+- patterns without regard to case, the flag `i`
 - every other option, `-s` and `-R` among them, and every call when there is a `~/.jq`
 - everything on macOS
 

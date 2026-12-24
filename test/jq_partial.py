@@ -388,6 +388,11 @@ split([];empty)
 1720000000|strftime("%Ec %Od")
 0|strftime("%100000d")|length
 [[nan]]|. - .
+["ß","ẞ","ss","SS"]|map(test("ss";"i"))
+["ﬀ","ﬁ","ﬂ","ﬃ","ﬆ","ſ","K","Å"]|map([test("ff";"i"),test("fi";"i"),test("fl";"i"),test("ffi";"i"),test("st";"i"),test("s";"i"),test("k";"i"),test("[a-z]";"i"),test("\\w";"i")])
+"straße"|sub("strasse";"x";"i")
+"Straße STRASSE"|gsub("s+";"x";"i")
+["ß","ﬁ","K","ſ","é","É","ǆ","İ","ı"]|map([test("ss"),test("fi"),test("k"),test("s"),test("\\w"),test("[a-z]"),test("[^a-z]"),test("."),test("^\\w$")])
 [[nan]]|. as $x|. == $x
 [[nan]]|IN(..)
 [[nan]]|[.[0],.[0]]|unique

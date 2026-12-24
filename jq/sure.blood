@@ -443,15 +443,15 @@ priv fn surely_number(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
 /// out or come from the command line; so must the flags.
 priv fn plain_regex(nodes: Vec<Node>, vars: Vec<Var>, flow: Vec<Flow>, call: RegexCall) -> bool {
     let .Some(pattern) = known_text(nodes, vars, call.pattern) else { return false }
-    let folds: bool = false
     if call.flags is .Some(f) {
         let .Some(flags) = known_text(nodes, vars, f) else { return false }
-        if !(flags == "" || flags == "g" || flags == "i") { return false }
-        folds = flags == "i"
+        // Without regard to case jq's library knows more than letters in two sizes: `ss` finds `ß`, `ff` the
+        // one character for both, `k` the sign for Kelvin. So `i` is jq's.
+        if !(flags == "" || flags == "g") { return false }
     }
     if call.replace is .Some(r) { if multiple(flow, r) { return false } }
     let empty: bool = false
-    if !plain_pattern(pattern, folds, mut empty) { return false }
+    if !plain_pattern(pattern, mut empty) { return false }
     // Where jq goes on after an empty match is its own way.
     call.op is .Test || !empty
 }
@@ -467,15 +467,15 @@ priv fn known_text(nodes: Vec<Node>, vars: Vec<Var>, id: NodeId) -> Option<str> 
 /// What a pattern may be made of: plain characters, `.`, sets, `\d \s \w`, groups, choices, `^` where a branch
 /// begins and `$` where it ends, and one repeat after a character, a set, or a group that has no repeat in it.
 /// `empty` says whether it could match nothing.
-priv fn plain_pattern(re: str, folds: bool, mut empty: bool) -> bool {
+priv fn plain_pattern(re: str, mut empty: bool) -> bool {
     let v: [u8] = re
     if v.len > 400u64 { return false }
     let i: u64 = 0u64
-    if !plain_branches(v, folds, mut i, mut empty, 0u64) { return false }
+    if !plain_branches(v, mut i, mut empty, 0u64) { return false }
     i == v.len
 }
 
-priv fn plain_branches(v: [u8], folds: bool, mut i: u64, mut empty: bool, depth: u64) -> bool {
+priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, depth: u64) -> bool {
     if depth > 10u64 { return false }
     let some_empty: bool = false
     let branch_empty: bool = true
@@ -523,7 +523,7 @@ priv fn plain_branches(v: [u8], folds: bool, mut i: u64, mut empty: bool, depth:
                 }
             }
             let from: u64 = i
-            if !plain_branches(v, folds, mut i, mut nothing, depth + 1u64) || at_or_zero(v, i) != ')' { return false }
+            if !plain_branches(v, mut i, mut nothing, depth + 1u64) || at_or_zero(v, i) != ')' { return false }
             for k in from..i { if v[k] == '*' || v[k] == '+' || v[k] == '?' || v[k] == '{' || v[k] == '^' || v[k] == '$' { repeats = false } }
             if nothing { repeats = false }
             i += 1u64
