@@ -439,6 +439,12 @@ for odd in (b'{"id":8,"name":"del \x7f"}\n', b'{"id":8,"na\x7fme":1}\n', b'{"id"
         for g in (".name", ".", "select(.id>7)"):
             x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", g, P], executable=b, capture_output=True) for b in (OLD, NEW))); F.append(g)
             if x != y: bad += 1; print("DIFFERENT", odd, at, g, x[0], y[0], len(x[1]), len(y[1]), x[2][:100], y[2][:100])
+# every class of characters on every character there is
+import json
+EACH = json.dumps([chr(c) for c in range(1, 0x110000) if not 0xD800 <= c < 0xE000], ensure_ascii=False).encode()
+for p in (r"\w", r"\d", r"\s", ".", "[^a-z]", r"[^\w]", r"[\d.]", r"[^\s]", "[a-z]", "s", "^.$", "$"):
+    f = f"map(test({json.dumps(p)}))"; x, y = (subprocess.run(["jq", "-c", f], executable=b, input=EACH, capture_output=True).stdout for b in (OLD, NEW)); F.append(f)
+    if x != y: bad += 1; print("DIFFERENT", f, "on", sum(i != j for i, j in zip(json.loads(x), json.loads(y))), "characters")
 # a file that is cut while several cores read it: the end is missing, and that has to be said
 if shutil.which("strace"):
     open(P, "wb").write(b"".join(b'{"id":%d,"msg":"hello there hello there"}\n' % i for i in range(20000)))

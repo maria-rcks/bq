@@ -464,9 +464,10 @@ priv fn known_text(nodes: Vec<Node>, vars: Vec<Var>, id: NodeId) -> Option<str> 
     }
 }
 
-/// What a pattern may be made of: plain characters, `.`, sets, `\d \s \w`, groups, choices, `^` where a branch
+/// What a pattern may be made of: plain characters, `.`, sets, `\s`, groups, choices, `^` where a branch
 /// begins and `$` where it ends, and one repeat after a character, a set, or a group that has no repeat in it.
-/// `empty` says whether it could match nothing.
+/// `empty` says whether it could match nothing. What is a letter or a digit, for `\w` and `\d`, depends on
+/// the version of Unicode, and jq's library also counts `²` as one; the others were compared on every character.
 priv fn plain_pattern(re: str, mut empty: bool) -> bool {
     let v: [u8] = re
     if v.len > 400u64 { return false }
@@ -535,7 +536,7 @@ priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, depth: u64) -> bool
                 let a: u8 = at_or_zero(v, i)
                 if a == '\\' {
                     let e: u8 = at_or_zero(v, i + 1u64)
-                    if !(e == '\\' || e == ']' || e == '[' || e == '-' || e == '/' || e == '.' || e == '^' || e == 'd' || e == 's' || e == 'w' || e == 'n' || e == 't') { return false }
+                    if !(e == '\\' || e == ']' || e == '[' || e == '-' || e == '/' || e == '.' || e == '^' || e == 's' || e == 'n' || e == 't') { return false }
                     i += 2u64
                     if at_or_zero(v, i) == '-' && at_or_zero(v, i + 1u64) != ']' { return false }
                 } else {
@@ -553,7 +554,7 @@ priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, depth: u64) -> bool
             i += 1u64
         } else if c == '\\' {
             let e: u8 = at_or_zero(v, i + 1u64)
-            if !(e == 'd' || e == 's' || e == 'w' || e == 'n' || e == 't') {
+            if !(e == 's' || e == 'n' || e == 't') {
                 let sign: bool = false
                 for k in b".*+?()[]{}|^$/\\-" { if e == k { sign = true } }
                 if !sign { return false }
