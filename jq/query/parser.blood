@@ -479,6 +479,7 @@ priv fn finish_program(move p: Parser, stack_bytes: u64, move libraries: Vec<std
             _ => (),
         }
     }
+    if !plainly_evaluated(p.nodes, p.vars, flow) { fail compile_at(p, 0u64, "a filter that jq evaluates in its own way") }
     let effects = has_effects(p.nodes)
     let init_depth_ub: u64 = FAST_WALK_DEPTH
     for vi in 0..p.vars.len() {

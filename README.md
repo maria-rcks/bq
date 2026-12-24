@@ -29,20 +29,17 @@ Keep the original installed, and at version 1.7.1: other versions give other ans
 
 ## What it does itself
 
-Before it reads any input, bq decides whether it covers a call. If not, the process becomes the original, with the same arguments. It covers most of the language: paths, pipes, functions, `reduce`, `foreach`, `try`, assignments, string formats, regular expressions, dates in UTC and `input`, with `-r`, `-j`, `-c`, `-s`, `-n`, `-e`, `-R`, `-S`, `--tab`, `--indent`, `--arg`, `--argjson` and their relatives.
+Before it reads any input, bq decides whether it covers a call. If not, the process becomes the original, with the same arguments. It answers filters that are written plainly and use only what has been compared closely with jq: paths, pipes, `select`, `map`, `if`, `//`, objects and arrays, string formats, assignments to plain paths, `test`, `sub`, `gsub` and `scan` with simple patterns, and some 70 functions, with `-r`, `-j`, `-c`, `-s`, `-n`, `-e`, `-a`, `-S`, `-M`, `--tab`, `--indent`, `--arg`, `--argjson`, `--slurpfile` and `--rawfile`. `jq/sure.blood` has the rules.
 
 These always go to the original:
 
-- several input files, a file that can't be read, `--seq`, `--stream`, `-C`, and a terminal as output
+- several input files, a file that can't be read, and a terminal as output
 - a filter or command line with a mistake in it, so that the message is jq's own
-- functions that call themselves, `?//`, and `reduce`, `foreach`, `until`, `while` and `.[…]` where a single value is expected and several can come
-- an assignment, `path` or `del` on anything but a plain path, and regular expressions that jq's library might read differently
-- local time: `localtime`, `strflocaltime`, and dates with `%Z` or `%s`
-- `strptime`, `debug`, `stderr`, `repeat`, `combinations`, `splits`, `leaf_paths`, and most of the C library's math, such as `pow` and `log`
-- `input` and `halt` when they read standard input, since the next program finds the rest
+- `def`, `reduce`, `foreach`, `try`, `label`, `?//`, comments, dates, `input`, `halt`, and any function that isn't in the list
+- operators and arguments that get several values at once, where jq's order decides which error is seen
+- comparing two arrays or objects that could both come from the same place in the input
+- every other option, `-R` among them, and every call when there is a `~/.jq`
 - everything on macOS
-
-Known difference: when a filter has two faults, the message can name the other one. That happens in about 1 of 10,000 random filters, so `test/run.sh` sometimes shows a case and ends with 1. Broken JSON on a line longer than 4,095 bytes can bring `input` one error less than in jq.
 
 ## Tests
 

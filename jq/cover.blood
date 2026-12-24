@@ -3,6 +3,8 @@
 namespace jq
 
 priv fn covered(cfg: Cli) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    // Lines longer than its buffer jq cuts in the middle of characters.
+    if cfg.raw_input { return false }
     if !(cfg.show is .Run) || cfg.seq || !(cfg.input_mode is .Values) { return false }
     if cfg.color || (!cfg.monochrome && std.sys.Stdio.is_tty(1)) { return false }
     if !cfg.have_filter && !cfg.have_filter_file { return false }
@@ -15,7 +17,7 @@ priv fn covered(cfg: Cli) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Fa
     }
     // These write messages in the middle of a run, between blocks of output.
     let program: str = filter_text(cfg)?
-    if program.contains("debug") || program.contains("stderr") { return false }
+    if program.contains("debug") || program.contains("stderr") || !plainly_written(program) { return false }
     // These can stop before the input ends, and the next program finds the rest.
     if reads_stdin(cfg) {
         if program.contains("input") || program.contains("halt") { return false }

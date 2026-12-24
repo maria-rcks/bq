@@ -1,0 +1,733 @@
+/// Which filters are certain to mean the same to jq 1.7.1 and to this program. jq's grammar has corners
+/// that no list of exceptions ever covered: a `?` before `as`, a minus before a product, `break` with a name
+/// that isn't one. So this says yes only to filters written in the plain way that nearly all are, and
+/// to functions that were compared closely. The original gets the rest before any input is read.
+namespace jq
+
+/// The functions answered here, with the number of their arguments.
+priv const ANSWERED: str = " add/0 all/0 all/1 any/0 any/1 arrays/0 ascii_downcase/0 ascii_upcase/0 booleans/0 ceil/0 contains/1 del/1 empty/0 endswith/1 env/0 error/0 error/1 fabs/0 first/0 first/1 flatten/0 flatten/1 floor/0 from_entries/0 getpath/1 group_by/1 gsub/2 gsub/3 has/1 index/1 inside/1 iterables/0 join/1 keys/0 keys_unsorted/0 last/0 last/1 length/0 limit/2 ltrimstr/1 map/1 map_values/1 max/0 max_by/1 min/0 min_by/1 not/0 nulls/0 numbers/0 objects/0 path/1 paths/0 range/1 range/2 recurse/0 reverse/0 rindex/1 round/0 rtrimstr/1 scalars/0 scan/1 select/1 sort/0 sort_by/1 split/1 sqrt/0 startswith/1 strings/0 sub/2 sub/3 test/1 test/2 to_entries/0 tojson/0 tonumber/0 tostring/0 type/0 unique/0 unique_by/1 utf8bytelength/0 values/0 with_entries/1 IN/1 "
+
+priv fn answered(name: str, count: u64) -> bool { ANSWERED.contains(" $name/$count ") }
+
+/// What a bracket belongs to. A string's `\(` and an `if` open one as well.
+@derive(Eq, Copy)
+priv enum Opened { Top, Group, Call, Index, Array, Object, Inside, If }
+
+/// What came last: nothing that has a value yet, or a term of this kind.
+@derive(Eq, Copy)
+priv enum Seen { Nothing, Dot, Dots, Field, Var, Word, Grouped, Indexed, Made, Text, Format, Number, Fixed, Ended, Optional }
+
+/// Where an object is: before a key, after one that may stand alone, after one that needs its `:`, or in a value.
+@derive(Eq, Copy)
+priv enum Member { Key, Short, Long, Value }
+
+/// One open bracket. `sets` and `weighs` say whether an assignment, or an operator that jq ranks around it in
+/// unexpected ways, came since the last `|`, `,` or `;`, and `works` whether any operator did.
+@derive(Copy)
+priv struct Level { open: Opened, member: Member = Member.Key, sets: bool = false, weighs: bool = false, works: bool = false }
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn at_or_zero(v: [u8], i: u64) -> u8 { if i < v.len { v[i] } else { 0u8 } }
+
+/// The place after `[1:2]`, `[-1:]` or `[:3]`, whose first bracket is at `from`; or `from` for anything else.
+priv fn after_slice(v: [u8], from: u64) -> u64 {
+    let i: u64 = from + 1u64
+    let numbers: u64 = 0u64
+    for part in 0u64..2u64 {
+        let begin: u64 = i
+        if at_or_zero(v, i) == '-' { i += 1u64 }
+        let first: u64 = i
+        while digit(at_or_zero(v, i)) { i += 1u64 }
+        if i - first > 9u64 || (i == first && i > begin) || (i - first > 1u64 && v[first] == '0') { return from }
+        if i > first { numbers += 1u64 }
+        if at_or_zero(v, i) != (if part == 0u64 { ':' } else { ']' }) { return from }
+        i += 1u64
+    }
+    if numbers == 0u64 { from } else { i }
+}
+
+/// The place after a string's next run of text, from inside it: after its closing quote, or after a `\(`.
+/// `.None` for an escape or a character that isn't ordinary.
+priv fn after_text(v: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < v.len {
+        let c: u8 = v[i]
+        if c == '"' { return .Some(i + 1u64) }
+        if c < 32u8 || c == 127u8 { return .None }
+        if c != '\\' { i += 1u64; continue }
+        let e: u8 = at_or_zero(v, i + 1u64)
+        if e == '(' { return .Some(i + 2u64) }
+        if !(e == '"' || e == '\\' || e == '/' || e == 'n' || e == 't' || e == 'r') { return .None }
+        i += 2u64
+    }
+    .None
+}
+
+/// Whether the whole filter is written plainly.
+priv fn plainly_written(text: str) -> bool {
+    let v: [u8] = text
+    if v.len > 20_000u64 { return false }
+    let levels: Vec<Level> = [Level { open: .Top }]
+    let last: Seen = .Nothing
+    // Where the last token ended: a suffix has to follow at once.
+    let ended: u64 = 0u64
+    let i: u64 = 0u64
+    let inside: bool = false
+    while i < v.len {
+        let top: u64 = levels.len() - 1u64
+        if top > 40u64 { return false }
+        if inside {
+            i = after_text(v, i) ?? return false
+            inside = false
+            ended = i
+            if v[i - 1u64] == '(' { levels.push(Level { open: .Inside }); last = .Nothing; continue }
+            last = .Text
+            if levels[top].open is .Object && levels[top].member is .Key { levels[top].member = .Long; last = .Nothing }
+            continue
+        }
+        let c: u8 = v[i]
+        let next: u8 = at_or_zero(v, i + 1u64)
+        if c == ' ' || c == '\n' || c == '\t' { i += 1u64; continue }
+        let here: Level = levels[top]
+        let close_by: bool = i == ended && i > 0u64
+        let key: bool = here.open is .Object && here.member is .Key
+        if here.open is .Object && !key && !(here.member is .Value) && c != ':' && !(here.member is .Short && (c == ',' || c == '}')) { return false }
+        let fresh: bool = last is .Nothing
+        // Terms and their suffixes.
+        if c == '"' {
+            // A key with something worked out inside it is rare, and would end up here as a plain one.
+            if key { let k: u64 = after_text(v, i + 1u64) ?? return false; if v[k - 1u64] != '"' { return false } }
+            if !fresh && !(last is .Format) { return false }
+            inside = true
+            i += 1u64
+            continue
+        }
+        if c == '(' {
+            if !fresh { return false }
+            levels.push(Level { open: .Group })
+            i += 1u64
+            continue
+        }
+        if key && !(letter(c) || c == '$' || (c == '}' && at_or_zero(v, ended - 1u64) == '{')) { return false }
+        if c == '.' {
+            let suffix: bool = !fresh
+            if suffix && !(close_by && (last is .Field || last is .Var || last is .Word || last is .Grouped || last is .Indexed || last is .Optional)) { return false }
+            if next == '.' {
+                if suffix || at_or_zero(v, i + 2u64) == '.' || at_or_zero(v, i + 2u64) == '[' || at_or_zero(v, i + 2u64) == '"' || letter(at_or_zero(v, i + 2u64)) || digit(at_or_zero(v, i + 2u64)) { return false }
+                last = .Dots
+                i += 2u64
+            } else if letter(next) {
+                i += 1u64
+                while letter(at_or_zero(v, i)) || digit(at_or_zero(v, i)) { i += 1u64 }
+                last = .Field
+            } else if next == '"' {
+                i = after_text(v, i + 2u64) ?? return false
+                if v[i - 1u64] != '"' { return false }
+                last = .Field
+            } else {
+                if suffix || digit(next) || next == '$' || next == '@' || next == '?' || next == '(' || next == '{' { return false }
+                last = .Dot
+                i += 1u64
+            }
+            ended = i
+            continue
+        }
+        if c == '[' {
+            if fresh {
+                levels.push(Level { open: .Array })
+                i += 1u64
+                ended = i
+                continue
+            }
+            if !close_by || !(last is .Dot || last is .Field || last is .Var || last is .Word || last is .Grouped || last is .Indexed || last is .Optional) { return false }
+            let past: u64 = after_slice(v, i)
+            if past > i { i = past; last = .Indexed; ended = i; continue }
+            if next == ']' { i += 2u64; last = .Indexed; ended = i; continue }
+            levels.push(Level { open: .Index })
+            last = .Nothing
+            i += 1u64
+            continue
+        }
+        if c == '{' {
+            if !fresh { return false }
+            levels.push(Level { open: .Object })
+            i += 1u64
+            ended = i
+            continue
+        }
+        if c == '?' {
+            // Only right after a step of a path; `?` after other terms, and two of them, bind in ways of their own.
+            if !close_by || !(last is .Field || last is .Indexed) || next == '/' || next == '?' { return false }
+            last = .Optional
+            i += 1u64
+            ended = i
+            continue
+        }
+        if c == '$' {
+            if !fresh || !letter(next) { return false }
+            let from: u64 = i + 1u64
+            i = from
+            while letter(at_or_zero(v, i)) || digit(at_or_zero(v, i)) { i += 1u64 }
+            let name: str = std.text.from_utf8_lossy(v[from..i])
+            if reserved(name) || name.starts_with("__") || at_or_zero(v, i) == ':' && at_or_zero(v, i + 1u64) == ':' { return false }
+            if key { levels[top].member = .Short } else { last = .Var }
+            ended = i
+            continue
+        }
+        if c == '@' {
+            if !fresh || !letter(next) { return false }
+            let from: u64 = i + 1u64
+            i = from
+            while letter(at_or_zero(v, i)) || digit(at_or_zero(v, i)) { i += 1u64 }
+            if formatter_named(std.text.from_utf8_lossy(v[from..i])) is .None || std.bytes.eq(v[from..i], b"base64d") { return false }
+            last = .Format
+            ended = i
+            continue
+        }
+        if digit(c) || (c == '-' && fresh) {
+            if !fresh { return false }
+            if c == '-' && !digit(next) { return false }
+            let from: u64 = if c == '-' { i + 1u64 } else { i }
+            i = from
+            while digit(at_or_zero(v, i)) { i += 1u64 }
+            if i - from > 1u64 && v[from] == '0' { return false }
+            if at_or_zero(v, i) == '.' {
+                if !digit(at_or_zero(v, i + 1u64)) { return false }
+                i += 1u64
+                while digit(at_or_zero(v, i)) { i += 1u64 }
+            }
+            if i - from > 15u64 || letter(at_or_zero(v, i)) || at_or_zero(v, i) == '.' || at_or_zero(v, i) == '[' { return false }
+            if c == '-' {
+                // To jq a minus covers the whole product after it, and more.
+                let k: u64 = i
+                while k < v.len && (v[k] == ' ' || v[k] == '\n' || v[k] == '\t') { k += 1u64 }
+                let after: u8 = at_or_zero(v, k)
+                if after == '*' || after == '/' || after == '%' || after == '?' || after == 'a' || after == 'o' || v[from] == '0' { return false }
+                if here.works { return false }
+            }
+            last = .Number
+            ended = i
+            continue
+        }
+        if letter(c) {
+            let from: u64 = i
+            while letter(at_or_zero(v, i)) || digit(at_or_zero(v, i)) { i += 1u64 }
+            let word: str = std.text.from_utf8_lossy(v[from..i])
+            if at_or_zero(v, i) == ':' && at_or_zero(v, i + 1u64) == ':' { return false }
+            if key {
+                if reserved(word) { return false }
+                levels[top].member = .Short
+                ended = i
+                continue
+            }
+            ended = i
+            if word == "if" {
+                if !fresh { return false }
+                levels.push(Level { open: .If })
+                continue
+            }
+            if word == "then" || word == "elif" || word == "else" || word == "end" {
+                if fresh || !(here.open is .If) { return false }
+                if word == "end" { levels.truncate(top); last = .Ended } else { levels[top] = Level { open: .If }; last = .Nothing }
+                continue
+            }
+            if word == "and" || word == "or" {
+                if fresh || here.sets || (here.open is .Object) { return false }
+                levels[top].weighs = true; levels[top].works = true
+                last = .Nothing
+                continue
+            }
+            if word == "as" {
+                // `TERM as $name |`, with nothing but that term since the last `|`.
+                if fresh || here.works || (here.open is .Object) || last is .Optional || last is .Ended || last is .Dots { return false }
+                if at_or_zero(v, i) != ' ' || at_or_zero(v, i + 1u64) != '$' || !letter(at_or_zero(v, i + 2u64)) { return false }
+                let begin: u64 = i + 2u64
+                i = begin
+                while letter(at_or_zero(v, i)) || digit(at_or_zero(v, i)) { i += 1u64 }
+                let name: str = std.text.from_utf8_lossy(v[begin..i])
+                if reserved(name) || name.starts_with("__") || name == "ENV" || name == "ARGS" { return false }
+                while at_or_zero(v, i) == ' ' { i += 1u64 }
+                if at_or_zero(v, i) != '|' || at_or_zero(v, i + 1u64) == '=' { return false }
+                i += 1u64
+                last = .Nothing
+                continue
+            }
+            if !fresh || reserved(word) { return false }
+            if word == "null" || word == "true" || word == "false" { last = .Fixed; continue }
+            if at_or_zero(v, i) == '(' {
+                levels.push(Level { open: .Call })
+                i += 1u64
+                continue
+            }
+            last = .Word
+            continue
+        }
+        // Closing brackets.
+        if c == ')' || c == ']' || c == '}' {
+            let empty: bool = close_by && fresh && (here.open is .Array || (here.open is .Object && key))
+            if fresh && !empty && !(here.open is .Object && here.member is .Short) { return false }
+            let fits: bool = match here.open {
+                .Group | .Call | .Inside => c == ')',
+                .Index | .Array => c == ']',
+                .Object => c == '}',
+                .Top | .If => false,
+            }
+            if !fits || top == 0u64 { return false }
+            levels.truncate(top)
+            i += 1u64
+            ended = i
+            last = match here.open { .Group | .Call => .Grouped, .Index => .Indexed, _ => .Made }
+            if here.open is .Inside { inside = true; continue }
+            // The key of an object, worked out.
+            if levels[top - 1u64].open is .Object && levels[top - 1u64].member is .Key { levels[top - 1u64].member = .Long; last = .Nothing }
+            continue
+        }
+        // Operators. All need a term before them, and an object's values are single terms.
+        if c == ':' {
+            if !(here.open is .Object) || here.member is .Value { return false }
+            levels[top].member = .Value
+            last = .Nothing
+            i += 1u64
+            continue
+        }
+        if c == ',' || c == ';' {
+            if here.open is .Object {
+                if c == ';' || (fresh && !(here.member is .Short)) { return false }
+                levels[top].member = .Key
+            } else {
+                if fresh || (c == ';' && !(here.open is .Call)) || here.open is .Index { return false }
+                levels[top] = Level { open: here.open }
+            }
+            last = .Nothing
+            i += 1u64
+            continue
+        }
+        if fresh || here.open is .Object { return false }
+        if c == '|' && next != '=' {
+            levels[top] = Level { open: here.open }
+            last = .Nothing
+            i += 1u64
+            continue
+        }
+        let third: u8 = at_or_zero(v, i + 2u64)
+        let sets: bool = false
+        let weighs: bool = false
+        let len: u64 = 1u64
+        if c == '/' && next == '/' { if third == '=' { sets = true; len = 3u64 } else if third == '/' { return false } else { weighs = true; len = 2u64 } }
+        else if c == '=' && next == '=' || c == '!' && next == '=' || c == '<' && next == '=' || c == '>' && next == '=' { weighs = true; len = 2u64 }
+        else if c == '<' || c == '>' { weighs = true }
+        else if c == '=' { sets = true }
+        else if next == '=' && (c == '|' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%') { sets = true; len = 2u64 }
+        else if !(c == '+' || c == '-' || c == '*' || c == '/' || c == '%') { return false }
+        // How these rank beside an assignment, or two of those, is jq's own way.
+        if (sets && here.works) || (weighs && here.sets) { return false }
+        if sets { levels[top].sets = true }
+        if weighs { levels[top].weighs = true }
+        levels[top].works = true
+        last = .Nothing
+        i += len
+    }
+    !inside && levels.len() == 1u64 && !(last is .Nothing)
+}
+
+/// One step of a path, or several after each other, without anything that jq finds its own way through:
+/// alternatives, conditions, functions, and slices with more behind them. `slice` allows one, at the very end.
+priv fn plain_path(nodes: Vec<Node>, id: NodeId, slice: bool, depth: u64) -> bool {
+    if depth > 200u64 { return false }
+    let next: u64 = depth + 1u64
+    match nodes[id.raw] {
+        .Identity | .Field { .. } | .Index { .. } | .Iterate { .. } => true,
+        .Slice { .. } => slice,
+        .Pipe { left, right } => plain_path(nodes, left, false, next) && plain_path(nodes, right, slice && one_place(nodes, left, next), next),
+        .Comma { left, right } => plain_path(nodes, left, false, next) && plain_path(nodes, right, false, next),
+        .DynIndex { target, key, .. } => plain_path(nodes, target, false, next) && (nodes[key.raw] is .Literal || nodes[key.raw] is .Var || nodes[key.raw] is .EnvVar),
+        .Call { op, .. } => op is .Select | .Empty | .Arrays | .Objects | .Iterables | .Booleans | .Numbers | .Strings | .Nulls | .Values | .Scalars,
+        .Recurse => true,
+        _ => false,
+    }
+}
+
+/// Whether a path leads to a single place: names and numbers, one after the other.
+priv fn one_place(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
+    if depth > 200u64 { return false }
+    match nodes[id.raw] {
+        .Identity | .Field { .. } | .Index { .. } => true,
+        .Pipe { left, right } => one_place(nodes, left, depth + 1u64) && one_place(nodes, right, depth + 1u64),
+        _ => false,
+    }
+}
+
+/// Whether nothing in the filter depends on the order in which jq takes several values at once, or on how
+/// it follows a path that isn't a plain one.
+///
+/// Two values count as equal to jq when they are the same piece of memory, and it forgets to look where in
+/// it: `.[:2] == .[-2:]` is true for any array, and `. == .` even with a `nan` inside. So whatever asks
+/// whether arrays or objects are equal has to have a side that can't come from the input.
+priv fn plainly_evaluated(nodes: Vec<Node>, vars: Vec<Var>, flow: Vec<Flow>) -> bool {
+    let cuts: bool = false
+    for node in nodes { if node is .Slice | .DynSlice { cuts = true } }
+    for node in nodes {
+        let fine: bool = match node {
+            // jq works out what is constant before it starts, and `1 / 0` is a mistake in the filter then.
+            .Binary { left, right, .. } if constant(nodes, left, 0u64) && constant(nodes, right, 0u64) => false,
+            .Binary { op, left, right } => match op {
+                // Of several values jq passes on the first before it works out the second, and that decides
+                // which of two errors is seen. Here an operator takes all its values at once.
+                .Alt => !multiple(flow, right) || empties(nodes, right),
+                _ => !multiple(flow, left) && !multiple(flow, right) && match op {
+                    .Eq | .Ne => surely_scalar(nodes, vars, left, 0u64) || surely_scalar(nodes, vars, right, 0u64) || two_places(nodes, left, right),
+                    .Sub => surely_number(nodes, left, 0u64) || surely_number(nodes, right, 0u64),
+                    _ => true,
+                },
+            },
+            // The same with `(a, b) | c`: jq is through with the first value before it looks at the second.
+            .Pipe { left, right } => !fails_late(nodes, left, 0u64) || calm(nodes, right, 0u64),
+            .Object { entries } => {
+                let ok: bool = true
+                for e in entries {
+                    if varying_field(flow, e) { ok = false }
+                    if e.key is .Expr { node } { if constant(nodes, node, 0u64) { ok = false } }
+                }
+                ok
+            },
+            .If { cond, .. } => !multiple(flow, cond),
+            .Assign { path, rhs, .. } => plain_path(nodes, path, false, 0u64) && !everywhere(nodes, path, 0u64) && !multiple(flow, rhs),
+            .Del { path } => plain_path(nodes, path, true, 0u64) && !everywhere(nodes, path, 0u64),
+            .Call { op, arg: .Some(arg) } => match op {
+                .Path => plain_path(nodes, arg, true, 0u64),
+                .Range => constant(nodes, arg, 0u64) && surely_number(nodes, arg, 0u64),
+                .MapValues => !multiple(flow, arg),
+                .Select | .Map | .First | .Last | .Any | .All | .WithEntries => true,
+                .UniqueBy | .GroupBy => !cuts && !multiple(flow, arg),
+                .InStream | .Index | .Rindex | .Contains | .Inside => constant(nodes, arg, 0u64) && (op is .InStream || !multiple(flow, arg)),
+                .Getpath => !multiple(flow, arg) && nodes[arg.raw] is .Array,
+                _ => !multiple(flow, arg),
+            },
+            .Call { op: .Unique, .. } => !cuts,
+            .Call2 { op, a, b } => match op {
+                .Limit => nodes[a.raw] is .Literal,
+                .Range => surely_number(nodes, a, 0u64) && surely_number(nodes, b, 0u64) && constant(nodes, a, 0u64) && constant(nodes, b, 0u64),
+                _ => false,
+            },
+            .Call3 | .Call4 | .Reduce | .Foreach | .Try { handler: .Some(_), .. } | .CallUser | .CallParam | .FreshLabel => false,
+            .Regex { call } => plain_regex(nodes, vars, flow, call),
+            _ => true,
+        }
+        if !fine { return false }
+    }
+    true
+}
+
+/// Whether `id` is a number for certain, or an error. Taking one array from another goes by what jq holds in
+/// the same place in memory when there is a `nan` in them.
+priv fn surely_number(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
+    if depth > 200u64 { return false }
+    match nodes[id.raw] {
+        .Literal { value } => value is .Number { .. },
+        .Pipe { right, .. } => surely_number(nodes, right, depth + 1u64),
+        .Binary { op, left, right } => (op is .Sub | .Mod) && (surely_number(nodes, left, depth + 1u64) || surely_number(nodes, right, depth + 1u64)),
+        .Call { op, .. } => op is .Length | .Utf8bytelength | .Floor | .Ceil | .Round | .Sqrt | .Fabs | .Tonumber,
+        _ => false,
+    }
+}
+
+/// Whether a call with a pattern has one that jq's library certainly reads as ours does. It must be written
+/// out or come from the command line; so must the flags.
+priv fn plain_regex(nodes: Vec<Node>, vars: Vec<Var>, flow: Vec<Flow>, call: RegexCall) -> bool {
+    let .Some(pattern) = known_text(nodes, vars, call.pattern) else { return false }
+    let folds: bool = false
+    if call.flags is .Some(f) {
+        let .Some(flags) = known_text(nodes, vars, f) else { return false }
+        if !(flags == "" || flags == "g" || flags == "i") { return false }
+        folds = flags == "i"
+    }
+    if call.replace is .Some(r) { if multiple(flow, r) { return false } }
+    let empty: bool = false
+    if !plain_pattern(pattern, folds, mut empty) { return false }
+    // Where jq goes on after an empty match is its own way.
+    call.op is .Test || !empty
+}
+
+priv fn known_text(nodes: Vec<Node>, vars: Vec<Var>, id: NodeId) -> Option<str> {
+    match nodes[id.raw] {
+        .Literal { value: .Str { value } } => .Some(value.clone()),
+        .Var { index } => match vars[index].value { .Str { value } => .Some(value.clone()), _ => .None },
+        _ => .None,
+    }
+}
+
+/// What a pattern may be made of: plain characters, `.`, sets, `\d \s \w`, groups, choices, `^` where a branch
+/// begins and `$` where it ends, and one repeat after a character, a set, or a group that has no repeat in it.
+/// `empty` says whether it could match nothing.
+priv fn plain_pattern(re: str, folds: bool, mut empty: bool) -> bool {
+    let v: [u8] = re
+    if v.len > 400u64 { return false }
+    let i: u64 = 0u64
+    if !plain_branches(v, folds, mut i, mut empty, 0u64) { return false }
+    i == v.len
+}
+
+priv fn plain_branches(v: [u8], folds: bool, mut i: u64, mut empty: bool, depth: u64) -> bool {
+    if depth > 10u64 { return false }
+    let some_empty: bool = false
+    let branch_empty: bool = true
+    let start: bool = true
+    loop {
+        if i >= v.len || v[i] == ')' {
+            if start { return false }
+            empty = some_empty || branch_empty
+            return true
+        }
+        let c: u8 = v[i]
+        if c == '|' {
+            if start { return false }
+            if branch_empty { some_empty = true }
+            branch_empty = true
+            start = true
+            i += 1u64
+            continue
+        }
+        if c == '^' {
+            if !start { return false }
+            i += 1u64
+            // It needs something after it in its branch.
+            if i >= v.len || v[i] == ')' || v[i] == '|' { return false }
+            continue
+        }
+        if c == '$' {
+            i += 1u64
+            if i < v.len && v[i] != ')' && v[i] != '|' { return false }
+            start = false
+            continue
+        }
+        start = false
+        let nothing: bool = false
+        let repeats: bool = true
+        if c == '(' {
+            i += 1u64
+            if at_or_zero(v, i) == '?' {
+                if at_or_zero(v, i + 1u64) == ':' { i += 2u64 } else {
+                    if at_or_zero(v, i + 1u64) != '<' || !letter(at_or_zero(v, i + 2u64)) { return false }
+                    i += 2u64
+                    while letter(at_or_zero(v, i)) || digit(at_or_zero(v, i)) { i += 1u64 }
+                    if at_or_zero(v, i) != '>' { return false }
+                    i += 1u64
+                }
+            }
+            let from: u64 = i
+            if !plain_branches(v, folds, mut i, mut nothing, depth + 1u64) || at_or_zero(v, i) != ')' { return false }
+            for k in from..i { if v[k] == '*' || v[k] == '+' || v[k] == '?' || v[k] == '{' || v[k] == '^' || v[k] == '$' { repeats = false } }
+            if nothing { repeats = false }
+            i += 1u64
+        } else if c == '[' {
+            i += 1u64
+            if at_or_zero(v, i) == '^' { i += 1u64 }
+            let count: u64 = 0u64
+            while at_or_zero(v, i) != ']' {
+                let a: u8 = at_or_zero(v, i)
+                if a == '\\' {
+                    let e: u8 = at_or_zero(v, i + 1u64)
+                    if !(e == '\\' || e == ']' || e == '[' || e == '-' || e == '/' || e == '.' || e == '^' || e == 'd' || e == 's' || e == 'w' || e == 'n' || e == 't') { return false }
+                    i += 2u64
+                    if at_or_zero(v, i) == '-' && at_or_zero(v, i + 1u64) != ']' { return false }
+                } else {
+                    if a < 32u8 || a > 126u8 || a == '[' || a == '&' || a == '^' { return false }
+                    if a == '-' && count > 0u64 && at_or_zero(v, i + 1u64) != ']' { return false }
+                    if at_or_zero(v, i + 1u64) == '-' && at_or_zero(v, i + 2u64) != ']' {
+                        let b: u8 = at_or_zero(v, i + 2u64)
+                        if !((digit(a) && digit(b)) || (a >= 'a' && a <= 'z' && b >= 'a' && b <= 'z') || (a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z')) || a > b { return false }
+                        i += 3u64
+                    } else { i += 1u64 }
+                }
+                count += 1u64
+            }
+            if count == 0u64 { return false }
+            i += 1u64
+        } else if c == '\\' {
+            let e: u8 = at_or_zero(v, i + 1u64)
+            if !(e == 'd' || e == 's' || e == 'w' || e == 'n' || e == 't') {
+                let sign: bool = false
+                for k in b".*+?()[]{}|^$/\\-" { if e == k { sign = true } }
+                if !sign { return false }
+            }
+            i += 2u64
+        } else {
+            if c == '*' || c == '+' || c == '?' || c == '{' || c == '}' || c == ']' || c < 32u8 || c > 126u8 { return false }
+            i += 1u64
+        }
+        // At most one repeat, and nothing after it that would change its kind.
+        let q: u8 = at_or_zero(v, i)
+        if q == '*' || q == '+' || q == '?' || q == '{' {
+            if !repeats { return false }
+            if q == '*' || q == '?' { nothing = true }
+            i += 1u64
+            if q == '{' {
+                let numbers: [u64; 2] = [0u64, 0u64]
+                let n: u64 = 0u64
+                loop {
+                    let from: u64 = i
+                    while digit(at_or_zero(v, i)) { numbers[n] = numbers[n] * 10u64 + (v[i] - '0').to_u64(); i += 1u64; if i - from > 3u64 { return false } }
+                    if i == from { return false }
+                    if n == 0u64 && at_or_zero(v, i) == ',' { i += 1u64; n = 1u64; if at_or_zero(v, i) == '}' { numbers[1] = 999u64; break }; continue }
+                    break
+                }
+                if at_or_zero(v, i) != '}' || numbers[0] == 0u64 || numbers[0] > 100u64 || (n == 1u64 && numbers[1] < numbers[0]) { return false }
+                i += 1u64
+            }
+            let after: u8 = at_or_zero(v, i)
+            if after == '*' || after == '+' || after == '?' || after == '{' { return false }
+        }
+        if !nothing { branch_empty = false }
+    }
+}
+
+/// Whether every option is one whose meaning is certain, each spelled out in full or as a single letter.
+/// Files named after `--args`, a lone `-` and `--` are jq's own affair.
+priv fn plain_options(raw: [std.bytes.Bytes]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len {
+        let v: [u8] = raw[i].view_of()
+        i += 1u64
+        if v.len == 0u64 { return false }
+        if v[0] != '-' { continue }
+        if v.len == 1u64 { return false }
+        if v[1] != '-' {
+            for k in 1u64..v.len {
+                let known: bool = false
+                for c in b"crsnejSaM" { if v[k] == c { known = true } }
+                if !known { return false }
+            }
+            continue
+        }
+        let known: bool = false
+        for word in ["--compact-output", "--raw-output", "--slurp", "--null-input", "--exit-status", "--join-output", "--sort-keys", "--ascii-output", "--monochrome-output", "--tab"] { if std.bytes.eq(v, word) { known = true } }
+        if known { continue }
+        if std.bytes.eq(v, b"--indent") {
+            if i >= raw.len || raw[i].len() != 1u64 || raw[i].byte(0u64) < '1' || raw[i].byte(0u64) > '7' { return false }
+            i += 1u64
+            continue
+        }
+        if !(std.bytes.eq(v, b"--arg") || std.bytes.eq(v, b"--argjson") || std.bytes.eq(v, b"--slurpfile") || std.bytes.eq(v, b"--rawfile")) || i + 1u64 >= raw.len { return false }
+        let name: [u8] = raw[i].view_of()
+        if name.len == 0u64 || !letter(name[0]) || std.bytes.starts_with(name, "__") || std.bytes.eq(name, b"ENV") || std.bytes.eq(name, b"ARGS") { return false }
+        for c in name { if !letter(c) && !digit(c) { return false } }
+        i += 2u64
+    }
+    true
+}
+
+/// Whether jq would read definitions of the user's own first.
+priv fn has_own_definitions() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return true }
+    if home.len() == 0u64 { return true }
+    try { let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$home/.jq"))?; true } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) }
+}
+
+/// Whether `id` is written out and takes nothing from the input.
+priv fn constant(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
+    if depth > 200u64 { return true }
+    let next: u64 = depth + 1u64
+    match nodes[id.raw] {
+        .Literal { .. } | .Var { .. } | .Array { body: .None } => true,
+        .Array { body: .Some(b) } => constant(nodes, b, next),
+        .Negate { operand } => constant(nodes, operand, next),
+        .Pipe { left, right } | .Comma { left, right } | .Binary { left, right, .. } => constant(nodes, left, next) && constant(nodes, right, next),
+        .Object { entries } => {
+            for e in entries {
+                if !constant(nodes, e.value, next) { return false }
+                if e.key is .Expr { node } { if !constant(nodes, node, next) { return false } }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether `id` is neither an array nor an object for certain.
+priv fn surely_scalar(nodes: Vec<Node>, vars: Vec<Var>, id: NodeId, depth: u64) -> bool {
+    if depth > 200u64 { return false }
+    let next: u64 = depth + 1u64
+    match nodes[id.raw] {
+        .Literal { value } => !(value is .List { .. } || value is .Object),
+        .Var { index } => vars[index].value is .Str { .. } | .Number { .. } | .Bool { .. } | .Null,
+        .Pipe { right, .. } => surely_scalar(nodes, vars, right, next),
+        .Comma { left, right } => surely_scalar(nodes, vars, left, next) && surely_scalar(nodes, vars, right, next),
+        .Binary { op, left, right } => match op {
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or => true,
+            .Add => written_text(nodes, left) || written_text(nodes, right),
+            _ => surely_number(nodes, id, depth),
+        },
+        .Regex { call } => call.op is .Test,
+        .Call { op, .. } => surely_number(nodes, id, depth) || op is .Tostring | .Tojson | .Type | .Not | .AsciiDowncase | .AsciiUpcase | .Has | .Contains | .Inside | .Startswith | .Endswith | .Any | .All | .InStream | .Join,
+        _ => false,
+    }
+}
+
+/// Anything added to a text or a number is one as well, or an error.
+priv fn written_text(nodes: Vec<Node>, id: NodeId) -> bool {
+    nodes[id.raw] is .Literal { value: .Str { .. } } || nodes[id.raw] is .Literal { value: .Number { .. } }
+}
+
+/// Whether two paths are plain names and numbers that lead to different places.
+priv fn two_places(nodes: Vec<Node>, a: NodeId, b: NodeId) -> bool {
+    let one: Vec<str> = []
+    let other: Vec<str> = []
+    if !names_of(nodes, a, mut one, 0u64) || !names_of(nodes, b, mut other, 0u64) { return false }
+    // A place inside the other one is another place too, but two numbers can mean the same one.
+    if one.len() != other.len() { return true }
+    for i in 0u64..one.len() { if one[i] != other[i] && one[i].starts_with(".") && other[i].starts_with(".") { return true } }
+    false
+}
+
+priv fn names_of(nodes: Vec<Node>, id: NodeId, mut out: Vec<str>, depth: u64) -> bool {
+    if depth > 200u64 { return false }
+    match nodes[id.raw] {
+        .Identity => true,
+        .Field { name, .. } => { out.push(".$name"); true },
+        .Index { index, .. } => { out.push("$index"); true },
+        .Pipe { left, right } => names_of(nodes, left, mut out, depth + 1u64) && names_of(nodes, right, mut out, depth + 1u64),
+        _ => false,
+    }
+}
+
+priv fn empties(nodes: Vec<Node>, id: NodeId) -> bool { nodes[id.raw] is .Call { op: .Empty, .. } }
+
+/// Whether a path has `..` in it. Changing a value and then what was in it goes by jq's own steps.
+priv fn everywhere(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
+    if depth > 200u64 { return true }
+    match nodes[id.raw] {
+        .Recurse | .Call { op: .Recurse, .. } => true,
+        .Pipe { left, right } | .Comma { left, right } => everywhere(nodes, left, depth + 1u64) || everywhere(nodes, right, depth + 1u64),
+        .DynIndex { target, .. } => everywhere(nodes, target, depth + 1u64),
+        _ => false,
+    }
+}
+
+/// Whether `id` never ends in an error, whatever comes in.
+priv fn calm(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
+    if depth > 200u64 { return false }
+    let next: u64 = depth + 1u64
+    match nodes[id.raw] {
+        .Literal { .. } | .Identity | .Recurse | .Var { .. } | .EnvVar { .. } | .Array { body: .None } => true,
+        .Comma { left, right } | .Pipe { left, right } => calm(nodes, left, next) && calm(nodes, right, next),
+        .Array { body: .Some(b) } => calm(nodes, b, next),
+        .Call { op, arg: .None } => op is .Tostring | .Tojson | .Type | .Not | .Empty | .Arrays | .Objects | .Iterables | .Booleans | .Numbers | .Strings | .Nulls | .Values | .Scalars,
+        _ => false,
+    }
+}
+
+/// Whether `id` has a `,` with something behind it that can end in an error.
+priv fn fails_late(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
+    if depth > 200u64 { return true }
+    let next: u64 = depth + 1u64
+    match nodes[id.raw] {
+        .Comma { left, right } => !calm(nodes, right, next) || fails_late(nodes, left, next),
+        .Pipe { left, right } => fails_late(nodes, left, next) || fails_late(nodes, right, next),
+        .If { then, els, .. } => fails_late(nodes, then, next) || fails_late(nodes, els, next),
+        .Bind { body, .. } => fails_late(nodes, body, next),
+        .Binary { op: .Alt, left, right } => fails_late(nodes, left, next) || fails_late(nodes, right, next),
+        .Try { body, .. } => fails_late(nodes, body, next),
+        _ => false,
+    }
+}

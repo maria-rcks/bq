@@ -368,13 +368,48 @@ stderr
 "aB-b[1]x"|[match("()";"g").string]
 "aB-b[1]x"|[match("a{,2}";"g").string]
 "aB-b[1]x"|[match("(?=x)";"g").string]
-"aB-b[1]x"|[match("(?<!a)B";"g").string]'''.split("\n")
+"aB-b[1]x"|[match("(?<!a)B";"g").string]
+[1,2,3,4,5]|del(.[-2:][])
+[1,2,3,4,5]|del(.[1:3]|..)
+[1,2,3,4,5]|del(.[1:3]|recurse)
+[1,2,3,4,5]|.[:2]==.[-2:]
+[1,2,3,4,5]|[.[:2],.[-2:]]|unique
+[1,2,3,4,5]|index(.[1:2])
+recurse_down
+(walk(.)|empty)=7
+del(walk(.)|select(false))
+.a , . ? as $y | 1
+def f: break $__loc__; 1
+.x = .c // 7
+.d += .y // 1
+"\(.a)-\é(.b)"
+split([];empty)
+"a,1"|capture("(?|x>a)")
+1720000000|strftime("%Ec %Od")
+0|strftime("%100000d")|length
+[[nan]]|. - .
+[[nan]]|. as $x|. == $x
+[[nan]]|IN(..)
+{([]):1}
+1/0
+-1*2
+.a? //"x"
+.a?//"x"
+{a:1,}
+..[0]
+.a .b
+[.[]|.b]?
+@base64d
+"\(1;2)"
+1 as $x | -$x
+.c | map((.[]? + .a?), reverse)
+.c | map(floor, .a | .b[] | .[0])'''.split("\n")
 bad = 0
 for f in F:
     x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", f], executable=b, input=D.encode(), capture_output=True) for b in (OLD, NEW)))
     if x != y: bad += 1; print("DIFFERENT", f, "\n   old", *x, "\n   new", *y)
 # one odd byte in a file large enough for several cores
-import tempfile
+import shutil, tempfile
 P = tempfile.mktemp(); row = b'{"id":7,"name":"some text","n":{"x":1}}\n'; many = row * 40000
 for odd in (b'{"id":8,"name":"del \x7f"}\n', b'{"id":8,"na\x7fme":1}\n', b'{"id":8,"name":"\\ud800"}\n', b'{"id":8,\x7f"name":1}\n', b'{"id":8,"name":"\xff"}\n', b'{"id":8,"name":"\x01"}\n', b'{"id":8,"id":9}\n', b'nan\n', b'{"id":8}{"id":9}\n'):
     for at in (0, 13000, 29999, 40000):
@@ -382,4 +417,20 @@ for odd in (b'{"id":8,"name":"del \x7f"}\n', b'{"id":8,"na\x7fme":1}\n', b'{"id"
         for g in (".name", ".", "select(.id>7)"):
             x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", g, P], executable=b, capture_output=True) for b in (OLD, NEW))); F.append(g)
             if x != y: bad += 1; print("DIFFERENT", odd, at, g, x[0], y[0], len(x[1]), len(y[1]), x[2][:100], y[2][:100])
+# a file that is cut while several cores read it: the end is missing, and that has to be said
+if shutil.which("strace"):
+    open(P, "wb").write(b"".join(b'{"id":%d,"msg":"hello there hello there"}\n' % i for i in range(20000)))
+    for first in range(1, 9):
+        p = subprocess.run(["strace", "-f", "-qq", "-o", "/dev/null", "-e", "trace=pread64", "-e", f"inject=pread64:retval=0:when={first}+", NEW, "-c", ".id", P], capture_output=True, env=os.environ | {"BLOOD_JQ_ORIGINAL": OLD}); F.append("cut")
+        if p.returncode == 0 and p.stdout.count(b"\n") != 20000: bad += 1; print("SILENT about a file that was cut, from read", first, "on:", p.stdout.count(b"\n"), "of 20000 lines")
+else: print("note: no strace, so files that are cut while they are read were not tried")
+# definitions of the user's own come first, and break the call when they are broken
+home = tempfile.mkdtemp()
+for text in ("{", "def f: 1", "def length: 7;"):
+    open(home + "/.jq", "w").write(text); x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", "length"], executable=b, input=D.encode(), capture_output=True, env=os.environ | {"HOME": home}) for b in (OLD, NEW))); F.append(text)
+    if x != y: bad += 1; print("DIFFERENT with ~/.jq", text, x, y)
+shutil.rmtree(home)
+for a in (["-n", "$ARGS", "--jsonargs", "-ana"], ["-n", "$ARGS", "--args", "a"], [".", "--", "x"], ["-n", "$__prog_args"], ["-nr", "@text", "-c"]):
+    x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", *a], executable=b, input=b"", capture_output=True) for b in (OLD, NEW))); F.append(a)
+    if x != y: bad += 1; print("DIFFERENT", a, x, y)
 os.unlink(P); print("filters", len(F), "different", bad); sys.exit(bad > 0)

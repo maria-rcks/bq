@@ -590,6 +590,7 @@ priv fn report(f: Fault) -> u8 needs { std.sys.Stdio, QueryHost } {
 /// Runs a covered call, or answers `.None` for the original. A mistake on the command line or in
 /// the filter is found before any input is read, so the original can say it in its own words.
 priv fn exec_raw_words(raw: [std.bytes.Bytes], stack_bytes: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, QueryHost, original.HostSys, std.tasks.Tasks } {
+    if !plain_options(raw) { return .None }
     try {
         let cfg = parse_raw_args_from_depth(raw, MAX_DOCUMENT_DEPTH)?
         if !covered(cfg)? { return .None };
@@ -603,7 +604,7 @@ pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, original.HostSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         original.HostSys.when_empty(b"jq: error: cannot allocate memory\n\x00", 134i32)
         let argv = std.os.args_bytes()
-        if !original.switched_off() && std.os.target() is .Linux && original.fd_open(1i32) && original.stdin_readable() {
+        if !original.switched_off() && std.os.target() is .Linux && original.fd_open(1i32) && original.fd_open(2i32) && original.stdin_readable() && original.at_ease(true, true) && !has_own_definitions() {
             // Grow the main-thread stack before any query, then cap recursion by the bytes we
             // really got: with `ulimit -Hs 8192` the kernel refuses the deep limit.
             let stack_bytes: u64 = ensure_stack()

@@ -1020,6 +1020,16 @@ priv fn stat_opt_fd(fd: Option<std.os.Fd>) -> Option<std.sys.Stat> needs { std.s
     }
 }
 
+/// What is wrong when a file became shorter than what was already read of it. jq, which reads in order,
+/// finds a value cut in two.
+priv const CUT: str = "Unfinished JSON term at EOF"
+
+/// Whether the file really ends at `place`, where nothing more could be read. A file that was cut while
+/// several cores read it ends before; without this the rest would be missing and nobody would know.
+priv fn ends_at(fd: std.os.Fd, place: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_fd(fd)?.len == place
+}
+
 /// Reads the next complete lines into `buf`. jq parses a line, or 4,095 bytes of a long one, only
 /// once it has all of it, so the start of an unfinished line waits in `carry`. From a pipe this
 /// takes one 4,096-byte block at a time; when jq stops at bad input the rest is still there for
@@ -1128,6 +1138,7 @@ priv fn read_json_loop(
         if flush_short && !ctx.slurp && (ctx.from_pipe || got < IN_CHUNK || out_tty) { flush(mut ctx)? }
     }
     if bom_gate(mut c, true)? { pump(mut c, true, mut ctx)? }
+    if fd is .Some(handle) && file_at is .Some(place) { if !ends_at(handle, place)? { fail parse_fault("$CUT at line ${c.line}, column ${c.col - 1u64}") } }
 }
 
 /// Reads standard input to its end, one chunk at a time.

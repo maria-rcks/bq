@@ -28,11 +28,13 @@ pub extern service HostSys {
     fn quit(code: i32) = "_exit";
     fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid";
     fn poll(@ptr mut watched: [u64], count: u64, wait: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn access(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "access";
     fn getpid() -> i32 = "getpid";
     fn getppid() -> i32 = "getppid";
     fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
     fn signal(number: i32, handler: u64) -> u64 = "signal";
     fn prctl(what: i32, value: u64) -> i32 fails { std.os.Errno } = "prctl";
+    fn getrlimit(what: i32, @ptr mut into: [u64]) -> i32 fails { std.os.Errno } = "getrlimit";
     fn find(@ptr name: [u8], @ptr wish: [u8], @ptr mut path: [u8], room: u64) -> i32 = "bt_find";
     /// What to say, with a zero byte at its end, and how to end when no memory is left. It must stay in place.
     fn when_empty(@ptr said: [u8], code: i32) = "bt_when_empty";
@@ -142,8 +144,32 @@ priv fn find(name: str, override_var: str) -> Option<str> needs { HostSys, std.s
     .Some(std.text.from_utf8_lossy(v[0u64..std.bytes.find_byte(v, 0u64, v.len, 0u8)]))
 }
 
-/// Whether there is an original to hand over to.
-pub fn is_there(name: str, override_var: str) -> bool needs { HostSys, std.sys.Env } { find(name, override_var) is .Some(_) }
+/// Whether this process runs under ordinary conditions: reading and writing wait when they have to, a
+/// reader that leaves ends the program, and there is no tight limit on memory or the stack. Each program has its own
+/// ways when that isn't so.
+pub fn at_ease(reads: bool, writes: bool) -> bool needs { HostSys } {
+    for fd in [0i32, 1i32] {
+        if (fd == 0i32 && !reads) || (fd == 1i32 && !writes) { continue }
+        let flags: i32 = try { HostSys.fcntl(fd, 3i32)? } catch { std.os.Errno { .. } => return false }
+        if (flags & 0o4000i32) != 0i32 { return false }
+    }
+    let pipes: u64 = HostSys.signal(13i32, 0u64)
+    if pipes != 0u64 { let _ = HostSys.signal(13i32, pipes); return false }
+    let room: [u64; 2] = [0u64; 2]
+    // The data segment, the stack and the address space.
+    for (what, least) in [(2i32, 1_073_741_824u64), (3i32, 1_048_576u64), (9i32, 1_073_741_824u64)] {
+        let known: bool = try { let _ = HostSys.getrlimit(what, mut room)?; true } catch { std.os.Errno { .. } => false }
+        if !known || room[0] < least { return false }
+    }
+    true
+}
+
+/// Whether there is an original to hand over to, and one that can be started: whoever names a place for it
+/// may name one where nothing is.
+pub fn is_there(name: str, override_var: str) -> bool needs { HostSys, std.sys.Env } {
+    let .Some(path) = find(name, override_var) else { return false }
+    try { let _ = HostSys.access(c_text(path)?.view_of(), 1i32)?; true } catch { std.os.Errno { .. } => false }
+}
 
 priv fn write_whole(fd: i32, data: [u8]) needs { HostSys } fails { std.os.Errno } {
     let rest: [u8] = data
@@ -205,7 +231,7 @@ priv enum Passed { All, ReaderLeft, NotRead { code: i32 }, NotWritten }
 /// it. This process stays, so it sees a failed read, and the original's end is its own end, signals
 /// included. Only whole lines are passed on: one that a failed read cuts off is no line for the
 /// original either. `.None` when the child could not be started.
-pub fn feed(name: str, override_var: str, args: Vec<std.bytes.Bytes>, taken: [u8], sep: u8) -> Option<Fed> needs { HostSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn feed(name: str, override_var: str, args: Vec<std.bytes.Bytes>, taken: [u8], sep: Option<u8>) -> Option<Fed> needs { HostSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let ends: [i32; 2] = [0i32; 2]
     // Both ends close by themselves when the child becomes the original.
     let piped: bool = try { let _ = HostSys.pipe2(mut ends, 0o2000000i32)?; true } catch { std.os.Errno { .. } => false }
@@ -260,7 +286,7 @@ pub fn feed(name: str, override_var: str, args: Vec<std.bytes.Bytes>, taken: [u8
 }
 
 /// Passes `taken` and then standard input to `to`, line by line, until either end is done.
-priv fn pass_lines(taken: [u8], to: i32, sep: u8) -> Passed needs { HostSys } {
+priv fn pass_lines(taken: [u8], to: i32, sep: Option<u8>) -> Passed needs { HostSys } {
     let held: std.bytes.Bytes = std.bytes.Bytes.new()
     held.push_bytes(taken)
     let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
@@ -268,7 +294,7 @@ priv fn pass_lines(taken: [u8], to: i32, sep: u8) -> Passed needs { HostSys } {
     loop {
         // Only the bytes since the last round can hold a new end of line.
         let cut: u64 = held.len()
-        while cut > fresh && held.byte(cut - 1u64) != sep { cut -= 1u64 }
+        if sep is .Some(mark) { while cut > fresh && held.byte(cut - 1u64) != mark { cut -= 1u64 } }
         if cut > fresh {
             try { write_whole(to, held.view_range(0u64, cut))? } catch { std.os.Errno { code } => return if code == 32i32 { .ReaderLeft } else { .NotWritten } }
             held.consume(cut)
@@ -288,14 +314,15 @@ priv fn pass_lines(taken: [u8], to: i32, sep: u8) -> Passed needs { HostSys } {
     }
 }
 
-/// Reads what is left on standard input onto the end of `into`. Answers the error of a failed read,
-/// or 0.
-pub fn read_rest(mut into: std.bytes.Bytes) -> i32 needs { HostSys } {
+/// Reads what is left on standard input onto the end of `into`, but stops when there are more than
+/// `most` bytes. Answers the error of a failed read, or 0.
+pub fn read_rest(mut into: std.bytes.Bytes, most: u64) -> i32 needs { HostSys } {
     let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
     loop {
         let n: i64 = try { HostSys.read(0i32, mut buf.slice_mut(0u64, 65536u64), 65536u64)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { return code } }
         if n <= 0i64 { return 0i32 }
         into.push_bytes(buf.view_of()[0u64..n.to_u64()])
+        if into.len() > most { return 0i32 }
     }
 }
 

@@ -369,6 +369,7 @@ priv fn parse_call(mut p: Parser, name: str) -> NodeId fails { Fault } {
             .Bind | .Label => (),
         }
     }
+    if !answered(name, count) { fail unexpected(p, "") }
     let .Some(op) = find_builtin(name, count) else {
         p.uses.truncate(mark)
         return unresolved(mut p, saved - name.len, "${name}/${count} is not defined")
