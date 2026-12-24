@@ -2,5 +2,5 @@
 Package {
     name: "original"
     src: "."
-    ffi: Ffi { symbols: ["execv", "lseek", "fcntl", "isatty", "fstat", "lstat", "mkostemp", "fchown", "fchmod", "llistxattr", "geteuid", "unlink", "rename", "read", "write", "close", "dup", "dup2", "open", "pipe2", "fork", "memfd_create", "_exit", "waitpid", "poll", "getpid", "getppid", "access", "kill", "signal", "prctl", "bt_find", "getrlimit", "bt_when_empty", "bt_half_made"] }
+    ffi: Ffi { symbols: ["execv", "lseek", "fcntl", "isatty", "fstat", "lstat", "mkostemp", "fchown", "fchmod", "llistxattr", "geteuid", "unlink", "rename", "read", "write", "close", "dup", "dup2", "open", "pipe2", "fork", "memfd_create", "_exit", "waitpid", "poll", "tee", "ioctl", "getpid", "getppid", "access", "kill", "signal", "prctl", "bt_find", "getrlimit", "bt_when_empty", "bt_half_made"] }
 }

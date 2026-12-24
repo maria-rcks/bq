@@ -244,6 +244,8 @@ priv struct Ctx {
     result_true: bool = false,
     /// Standard output is a terminal, which gets everything at once.
     to_terminal: bool,
+    /// Standard output is a file, or nothing at all, and no pipe.
+    to_file: bool = false,
     from_pipe: bool = false,
     held: Vec<Value>,
     last_doc: std.bytes.Bytes,
@@ -351,7 +353,11 @@ priv fn make_ctx(move ast: Ast, opts: RunOptions) -> Ctx {
 /// Passes on what the C library would have by now: full blocks, or everything with
 /// `--unbuffered` or on a terminal.
 priv fn flush(mut ctx: Ctx) needs { std.sys.Stdio } fails { Fault } {
-    if ctx.unbuffered || ctx.to_terminal { flush_all(mut ctx)? } else { write_blocks(mut ctx.out)? }
+    if ctx.unbuffered || ctx.to_terminal { return flush_all(mut ctx)? }
+    if !ctx.to_file || ctx.out.len() <= OUT_BLOCK { return write_blocks(mut ctx.out)? }
+    let full: u64 = (ctx.out.len() - 1u64) / OUT_BLOCK * OUT_BLOCK
+    write_full(ctx.out.view_range(0u64, full), true)?
+    ctx.out.consume(full)
 }
 
 /// Passes on everything, at the end of the run.

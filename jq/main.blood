@@ -99,12 +99,32 @@ priv const VERSION: str = "bjq ${VERSION_TRIPLE}\n";
 priv fn write_blocks(mut out: std.bytes.Bytes) needs { std.sys.Stdio } fails { Fault } {
     if out.len() <= OUT_BLOCK { return }
     let full: u64 = (out.len() - 1u64) / OUT_BLOCK * OUT_BLOCK
+    write_full(out.view_range(0u64, full), false)?
+    out.consume(full)
+}
+
+/// Writes blocks that are full: one at a time, as a reader of a pipe sees them under jq, or `at_once` into a
+/// file, where nobody can tell.
+priv fn write_full(blocks: [u8], at_once: bool) needs { std.sys.Stdio } fails { Fault } {
+    if at_once { if blocks.len > 0u64 { write_stdout(blocks)? }; return }
     let at: u64 = 0u64
-    while at < full {
-        write_stdout(out.view_range(at, at + OUT_BLOCK))?
+    while at < blocks.len {
+        write_stdout(blocks[at..at + OUT_BLOCK])?
         at += OUT_BLOCK
     }
-    out.consume(full)
+}
+
+/// Appends `data` to `out` and passes on every full block, like [[write_blocks]], but only copies what doesn't
+/// fill one.
+priv fn write_through(mut out: std.bytes.Bytes, data: [u8], at_once: bool) needs { std.sys.Stdio } fails { Fault } {
+    if out.len() > OUT_BLOCK { write_blocks(mut out)? }
+    if out.len() + data.len <= OUT_BLOCK { out.push_bytes(data); return }
+    let first: u64 = if out.len() == 0u64 { 0u64 } else { OUT_BLOCK - out.len() }
+    if first > 0u64 || out.len() == OUT_BLOCK { out.push_bytes(data[0u64..first]); write_stdout(out.view_of())?; out.clear() }
+    let rest: [u8] = data[first..data.len]
+    let full: u64 = if rest.len == 0u64 { 0u64 } else { (rest.len - 1u64) / OUT_BLOCK * OUT_BLOCK }
+    write_full(rest[0u64..full], at_once)?
+    out.push_bytes(rest[full..rest.len])
 }
 
 priv const OUT_BLOCK: u64 = 4096u64
@@ -499,8 +519,12 @@ priv fn run_cfg(move cfg: Cli, stack_bytes: u64) -> u8 needs { std.sys.Fs, std.s
     for i in 0..vars.len() {
         bound.push(Var { name: vars[i].name.clone(), value: vars[i].value.clone() })
     }
+    let only_ascii: bool = is_ascii(text)
     let ast: Ast = command_program(move text, move bound, move cfg.libraries, stack_bytes)?
-    if !null_input_flag && weighs_values(ast.nodes, ast.vars) && input_may_hold_odd_number(files) { fail compile("an odd number may decide this") }
+    let weighs: bool = weighs_values(ast.nodes, ast.vars)
+    let folds: bool = folds_letters(ast.nodes, ast.vars)
+    if folds && !(only_ascii && brings_only_ascii(ast.nodes, vars)) { fail compile("an odd letter may decide this") }
+    if !null_input_flag && (weighs || folds) && input_may_decide(files, weighs, folds) { fail compile("an odd number or letter may decide this") }
     if cfg.have_filter_file {
         let resolved = module_path(cfg.filter_path)
         ast.program_origin = if resolved.parent() is .Some(bytes) { std.path.OsPath.from_bytes(bytes).display_safe() } else { "." }
@@ -518,6 +542,7 @@ priv fn run_cfg(move cfg: Cli, stack_bytes: u64) -> u8 needs { std.sys.Fs, std.s
     let stdin_from: Option<i64> = if files.len() == 0u64 { try { .Some(original.HostSys.lseek(0i32, 0i64, 1i32)?) } catch { std.os.Errno { .. } => .None } } else { .None }
     ctx.from_pipe = files.len() == 0u64 && stdin_from is .None
     ctx.to_terminal = std.sys.Stdio.is_tty(1)
+    ctx.to_file = try { let _ = original.HostSys.lseek(1i32, 0i64, 1i32)?; !ctx.to_terminal } catch { std.os.Errno { .. } => false }
     try {
         if reads_source(ctx.ast) || (!raw_input && (cfg.seq || !(cfg.input_mode is .Values))) {
             run_pulling(mut ctx, files, raw_input, null_input_flag, cfg.input_mode)?

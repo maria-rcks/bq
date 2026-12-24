@@ -28,6 +28,8 @@ pub extern service HostSys {
     fn quit(code: i32) = "_exit";
     fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid";
     fn poll(@ptr mut watched: [u64], count: u64, wait: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn tee(from: i32, to: i32, n: u64, flags: u32) -> i64 fails { std.os.Errno } = "tee";
+    fn ioctl(fd: i32, what: u64, @ptr mut into: [i32]) -> i32 fails { std.os.Errno } = "ioctl";
     fn fcntl_with(fd: i32, cmd: i32, value: i32) -> i32 fails { std.os.Errno } = "fcntl";
     fn access(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "access";
     fn getpid() -> i32 = "getpid";
@@ -335,6 +337,7 @@ priv fn pass_lines(taken: [u8], to: i32, sep: Option<u8>, child: i32) -> Passed 
     held.push_bytes(taken)
     let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
     let fresh: u64 = 0u64
+    let given: u64 = taken.len
     loop {
         // Only the bytes since the last round can hold a new end of line.
         let cut: u64 = held.len()
@@ -350,12 +353,14 @@ priv fn pass_lines(taken: [u8], to: i32, sep: Option<u8>, child: i32) -> Passed 
         try { let _ = HostSys.poll(mut watched, 2u64, 0i32 - 1i32)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { return .NotRead { code } } }
         if (watched[1] >> 48u64) != 0u64 { return .ReaderLeft }
         if (watched[0] >> 48u64) == 0u64 { continue }
-        let most: u64 = if child > 0i32 { 10240u64 } else { 65536u64 }
+        // A sparing reader waits for the rest of its record of 10,240 bytes, which may come in small pieces.
+        let most: u64 = if child > 0i32 { 10240u64 - given % 10240u64 } else { 65536u64 }
         let n: i64 = try { HostSys.read(0i32, mut buf.slice_mut(0u64, most), most)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { return .NotRead { code } } }
         if n <= 0i64 {
             try { write_whole(to, held.view_of())? } catch { std.os.Errno { code } => return if code == 32i32 { .ReaderLeft } else { .NotWritten } }
             return .All
         }
+        given += n.to_u64()
         held.push_bytes(buf.view_of()[0u64..n.to_u64()])
     }
 }
@@ -396,4 +401,49 @@ pub fn run(name: str, override_var: str, args: Vec<std.bytes.Bytes>) -> u8 needs
             std.Malformed { .. } => 127,
         }
     }
+}
+
+/// All that is still to come on standard input when that is a pipe, without taking any of it out: whoever reads
+/// the pipe next finds everything. `.None` when its writer isn't through soon after its first bytes, or when
+/// there is more than a pipe holds. Until the first byte is there anyone would have to wait.
+pub fn whole_pipe() -> Option<std.bytes.Bytes> needs { HostSys } {
+    let size: i32 = try { HostSys.fcntl(0i32, 1032i32)? } catch { std.os.Errno { .. } => return .None }
+    let first: [u64; 1] = [1u64 << 32u64]
+    loop {
+        try { let _ = HostSys.poll(mut first, 1u64, 0i32 - 1i32)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { return .None } }
+        break
+    }
+    let waiting: [i32; 1] = [0i32]
+    let tries: u64 = 0u64
+    loop {
+        // Asked for nothing, it only reports that every writer is gone.
+        let ended: [u64; 1] = [0u64]
+        try { let _ = HostSys.poll(mut ended, 1u64, 1i32)? } catch { std.os.Errno { code } => if code != 4i32 { return .None } }
+        try { let _ = HostSys.ioctl(0i32, 0x541bu64, mut waiting)? } catch { std.os.Errno { .. } => return .None }
+        if waiting[0] < 0i32 || waiting[0] > size - 4_096i32 { return .None }
+        if ((ended[0] >> 48u64) & 16u64) != 0u64 { break }
+        tries += 1u64
+        if tries > 20u64 { return .None }
+    }
+    let there: u64 = waiting[0].to_u64()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if there == 0u64 { return .Some(out) }
+    let ends: [i32; 2] = [0i32; 2]
+    try { let _ = HostSys.pipe2(mut ends, 0o2000000i32)? } catch { std.os.Errno { .. } => return .None }
+    let _ = try HostSys.fcntl_with(ends[1], 1031i32, size)
+    // 2 is SPLICE_F_NONBLOCK.
+    let copied: i64 = try { HostSys.tee(0i32, ends[1], there, 2u32)? } catch { std.os.Errno { .. } => 0i64 }
+    let _ = try HostSys.close(ends[1])
+    if copied == there.to_i64() {
+        out.resize(there, 0u8)
+        let got: u64 = 0u64
+        while got < there {
+            let n: i64 = try { HostSys.read(ends[0], mut out.slice_mut(got, there), there - got)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { break } }
+            if n <= 0i64 { break }
+            got += n.to_u64()
+        }
+        out.truncate(got)
+    }
+    let _ = try HostSys.close(ends[0])
+    if out.len() == there { .Some(move out) } else { .None }
 }

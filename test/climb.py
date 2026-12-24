@@ -5,12 +5,12 @@ BIN holds ours (`sed` or `jq` or both; rows of a missing one are left out), if w
 own language does the same work in its own words, see OWN; it sits a row out where it has none. The originals come from /usr/bin. Inputs are made in DATA once.
 Prints the median time and peak memory of each, and how ours compares with the best opponent
 whose answer equals the original's. An answer that differs from the original's is marked `!`."""
-import sys, os, re, json, time, random, hashlib, statistics, datetime, platform, argparse, threading
+import sys, os, re, json, time, random, signal, hashlib, statistics, datetime, platform, argparse, threading
 P = argparse.ArgumentParser(); P.add_argument("bin"); P.add_argument("data"); P.add_argument("out"); P.add_argument("--set", default="main"); P.add_argument("--tier", default="tiny,mid,large")
 P.add_argument("--only", default=""); P.add_argument("--secs", type=float, default=0); P.add_argument("--tools", default=""); P.add_argument("--commit", default="?"); A = P.parse_args()
 SECOND = A.set == "second"; D = os.path.join(A.data, A.set); os.makedirs(D, exist_ok=True); os.chdir(D)
 SIZE = {"k": 40_000, "m": 1_000_000, "l": 100_000_000, "h": 1_000_000_000} if not SECOND else {"k": 23_000, "m": 2_600_000, "l": 61_000_000, "h": 640_000_000}
-TOOLS = {"sed": ["sed", "sed-base", "/usr/bin/sed", "uused", "busybox", "toybox", "bsdsed", "/usr/bin/perl", "sd", "rg"], "jq": ["jq", "jq-base", "/usr/bin/jq", "jq18", "jaq", "gojq", "xq", "yq", "jj", "jql", "dasel", "rq", "jsift"]}
+TOOLS = {"sed": ["sed", "sed-base", "/usr/bin/sed", "bsed", "uused", "busybox", "toybox", "bsdsed", "/usr/bin/perl", "sd", "rg"], "jq": ["jq", "jq-base", "/usr/bin/jq", "bjq", "jq18", "jaq", "gojq", "xq", "yq", "jj", "jql", "dasel", "rq", "jsift"]}
 WORDS = ("return value const error string buffer index count config request response handler import export default function while path name user".split() if not SECOND
          else "der die und line total sum table column row Größe naïve width height parse token stream open close flush drain queue".split())
 
@@ -96,19 +96,19 @@ ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "HOME": "/tmp"}
 LIMIT = 60  # seconds for a rival's first call in a row; one that needs longer is left out of it
 def find(t): return t if t[0] == "/" else os.path.join(A.bin, t)
 def run(path, tool, args, src, how, out=None, peak=False):
-    """One call. Answers seconds, peak MB and the exit code."""
+    """One call, started as a shell does, without Python's ignored SIGPIPE. Answers seconds, peak MB and the exit code."""
     files = [] if how != "file" else src if isinstance(src, list) else [src]; act = []; feeder = None; close = []
     fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644) if out else os.open("/dev/null", os.O_WRONLY); close.append(fd)
     if how == "pipe":
         r, w = os.pipe(); n = os.path.getsize(src)
         if n <= 60000: os.write(w, open(src, "rb").read()); os.close(w)
-        else: feeder = os.posix_spawn("/usr/bin/cat", ["cat", src], ENV, file_actions=[(os.POSIX_SPAWN_DUP2, w, 1), (os.POSIX_SPAWN_CLOSE, r)]); os.close(w)
+        else: feeder = os.posix_spawn("/usr/bin/cat", ["cat", src], ENV, file_actions=[(os.POSIX_SPAWN_DUP2, w, 1), (os.POSIX_SPAWN_CLOSE, r)], setsigdef=[signal.SIGPIPE]); os.close(w)
         act.append((os.POSIX_SPAWN_DUP2, r, 0)); close.append(r)
     else: act.append((os.POSIX_SPAWN_OPEN, 0, src if how == "in" else "/dev/null", os.O_RDONLY, 0))
     act += [(os.POSIX_SPAWN_DUP2, fd, 1), (os.POSIX_SPAWN_OPEN, 2, "/dev/null", os.O_WRONLY, 0)]
     argv = [tool] + args + files
     if peak: pr, pw = os.pipe(); act.append((os.POSIX_SPAWN_DUP2, pw, 3)); argv = ["peak", path] + argv; path = os.path.join(A.bin, "peak"); close.append(pw)
-    s = time.perf_counter(); pid = os.posix_spawn(path, argv, ENV, file_actions=act, setpgroup=0); stop = threading.Timer(LIMIT, os.killpg, (pid, 9)) if out else None
+    s = time.perf_counter(); pid = os.posix_spawn(path, argv, ENV, file_actions=act, setpgroup=0, setsigdef=[signal.SIGPIPE]); stop = threading.Timer(LIMIT, os.killpg, (pid, 9)) if out else None
     if stop: stop.start()
     _, st, ru = os.wait4(pid, 0); e = time.perf_counter() - s
     if stop: stop.cancel()
