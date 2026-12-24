@@ -727,13 +727,13 @@ priv fn calm(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
     }
 }
 
-/// Whether `id` has a `,` with something behind it that can end in an error.
+/// Whether `id` has a `,` with something behind it that can end in an error, or a `..` whose later values can.
 priv fn fails_late(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
     if depth > 200u64 { return true }
     let next: u64 = depth + 1u64
     match nodes[id.raw] {
         .Comma { left, right } => !calm(nodes, right, next) || fails_late(nodes, left, next),
-        .Pipe { left, right } => fails_late(nodes, left, next) || fails_late(nodes, right, next),
+        .Pipe { left, right } => fails_late(nodes, left, next) || fails_late(nodes, right, next) || (everywhere(nodes, left, next) && !calm(nodes, right, next)),
         .If { then, els, .. } => fails_late(nodes, then, next) || fails_late(nodes, els, next),
         .Bind { body, .. } => fails_late(nodes, body, next),
         .Binary { op: .Alt, left, right } => fails_late(nodes, left, next) || fails_late(nodes, right, next),

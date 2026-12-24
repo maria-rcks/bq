@@ -408,6 +408,8 @@ split([];empty)
 [[nan]]|[limit(3;.[],.[])]|unique
 [[nan]]|{a:.}|.b=.a|[.[]]|unique
 [[nan]]|unique
+[{"a":1,"b":2},{"a":2}]|[..|.a|map(.b)]
+[..|.b|.c]
 [{"a":[nan]},{"a":[nan]}]|map(.a)|unique
 [{"a":[nan],"v":1},{"a":[nan],"v":2}]|group_by(.a)
 [{"a":nan,"v":1},{"a":nan,"v":2},{"a":1,"v":3}]|sort_by(.a)
