@@ -366,9 +366,11 @@ priv fn one_place(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
 /// whether arrays or objects are equal has to have a side that can't come from the input.
 priv fn plainly_evaluated(nodes: Vec<Node>, vars: Vec<Var>, flow: Vec<Flow>) -> bool {
     if weighs_values(nodes, vars) {
-        // A `nan` could come out of these.
+        // A `nan` could come out of these, out of a sum too: of `Infinity` and `-Infinity`, or of numbers so
+        // large that they become that on the way.
         for node in nodes {
-            if node is .Binary { op: .Sub | .Mul | .Div | .Mod, .. } || node is .Assign { op: .Sub | .Mul | .Div | .Mod, .. } || node is .Call { op: .Sqrt | .Tonumber, .. } { return false }
+            if node is .Binary { op: .Sub | .Mul | .Div | .Mod, .. } || node is .Assign { op: .Add | .Sub | .Mul | .Div | .Mod, .. } || node is .Call { op: .Add | .Sqrt | .Tonumber, .. } { return false }
+            if node is .Binary { op: .Add, left, right } { if !surely_text(nodes, left, 0u64) && !surely_text(nodes, right, 0u64) { return false } }
             if node is .Var { index } { if !plain_var(vars[index].value) { return false } }
         }
     }
@@ -775,16 +777,21 @@ priv fn plain_var(value: Value) -> bool {
     }
 }
 
-/// Whether numbers are added, so that very large ones could end up as `nan`.
-priv fn adds_up(nodes: Vec<Node>) -> bool {
-    for node in nodes { if node is .Binary { op: .Add, .. } || node is .Call { op: .Add, .. } || node is .Assign { op: .Add, .. } { return true } }
-    false
+/// Whether `id` is a text for certain, or an error, as in `"\(.a): \(.b)"`. A sum with one is a text as well.
+priv fn surely_text(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
+    if depth > 200u64 { return false }
+    match nodes[id.raw] {
+        .Literal { value } => value is .Str { .. },
+        .Pipe { right, .. } => surely_text(nodes, right, depth + 1u64),
+        .Binary { op: .Add, left, right } => surely_text(nodes, left, depth + 1u64) || surely_text(nodes, right, depth + 1u64),
+        .Call { op, .. } => op is .Tostring | .Tojson | .Type | .Join | .Format | .AsciiDowncase | .AsciiUpcase,
+        _ => false,
+    }
 }
 
-/// Whether `v` may hold a `nan` outside of a longer word, or, where that matters, a number of 300 digits or
-/// with an exponent of three. In a text it means nothing, but that isn't looked at: saying yes too often
+/// Whether `v` may hold a `nan` outside of a longer word. In a text it means nothing, but that isn't looked at: saying yes too often
 /// only costs time.
-priv fn may_hold_nan(v: [u8], large: bool) -> bool {
+priv fn may_hold_nan(v: [u8]) -> bool {
     let i: u64 = 0u64
     loop {
         i = std.bytes.find_byte2(v, i, v.len, 'n', 'N')
@@ -796,27 +803,16 @@ priv fn may_hold_nan(v: [u8], large: bool) -> bool {
         if !part && (a == 'a' || a == 'A') && (n == 'n' || n == 'N') && !(letter(at_or_zero(v, i + 3u64)) && at_or_zero(v, i + 3u64) != '_') { return true }
         i += 1u64
     }
-    if !large { return false }
-    let run: u64 = 0u64
-    for k in 0u64..v.len {
-        if digit(v[k]) { run += 1u64; if run >= 300u64 { return true } } else {
-            if (v[k] == 'e' || v[k] == 'E') && run > 0u64 {
-                let from: u64 = if at_or_zero(v, k + 1u64) == '+' { k + 2u64 } else { k + 1u64 }
-                if digit(at_or_zero(v, from)) && digit(at_or_zero(v, from + 1u64)) && digit(at_or_zero(v, from + 2u64)) { return true }
-            }
-            if v[k] != '.' { run = 0u64 }
-        }
-    }
     false
 }
 
 /// How much of the input is looked at together, and how much of it once more with what follows.
 priv const LOOKED_AT: u64 = 1_048_576u64
-priv const AGAIN: u64 = 400u64
+priv const AGAIN: u64 = 8u64
 
 /// Looks through the whole input for a `nan` before anything is done with it. True as well when that can't
 /// be done: a pipe can only be read once, and waiting for its end could mean waiting for ever.
-priv fn input_may_hold_nan(files: Vec<Input>, large: bool) -> bool needs { std.sys.Fs, original.HostSys } {
+priv fn input_may_hold_nan(files: Vec<Input>) -> bool needs { std.sys.Fs, original.HostSys } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     if files.len() > 0u64 {
         let .File { path } = files[0] else { return true }
@@ -827,7 +823,7 @@ priv fn input_may_hold_nan(files: Vec<Input>, large: bool) -> bool needs { std.s
                 let n: u64 = std.sys.Fs.read_at(handle, at, LOOKED_AT, mut buf)?
                 if n == 0u64 { break false }
                 at += n
-                if may_hold_nan(buf.view_of(), large) { break true }
+                if may_hold_nan(buf.view_of()) { break true }
                 if buf.len() > AGAIN { buf.consume(buf.len() - AGAIN) }
             }
         } catch { std.sys.IoError { .. } => true }
@@ -842,7 +838,7 @@ priv fn input_may_hold_nan(files: Vec<Input>, large: bool) -> bool needs { std.s
             let n: i64 = original.HostSys.read(0i32, mut buf.slice_mut(was, was + LOOKED_AT), LOOKED_AT)?
             buf.truncate(was + n.to_u64())
             if n == 0i64 { break false }
-            if may_hold_nan(buf.view_of(), large) { break true }
+            if may_hold_nan(buf.view_of()) { break true }
             if buf.len() > AGAIN { buf.consume(buf.len() - AGAIN) }
         }
     } catch { std.os.Errno { .. } => true }

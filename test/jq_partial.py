@@ -459,9 +459,9 @@ for text in ("{", "def f: 1", "def length: 7;"):
     if x != y: bad += 1; print("DIFFERENT with ~/.jq", text, x, y)
 shutil.rmtree(home)
 # `nan` in all its spellings, in a file, a pipe and a file as standard input, under everything that weighs values
-for t in (b"[[nan],[nan]]", b"[NaN,1,nan]", b'[{"a":nan,"v":1},{"a":nan,"v":2},{"a":1}]', b"[[-nan],[nan1]]", b"nan", b'["nan","banana"]', b"[1e1000,-1e1000]", b"[1e308,1e308,-1e308,-1e308]", b" " * 1048575 + b"[[nan],[nan]]", b" " * 1048570 + b"[[nan],[nan]]"):
+for t in (b"[[nan],[nan]]", b"[NaN,1,nan]", b'[{"a":nan,"v":1},{"a":nan,"v":2},{"a":1}]', b"[[-nan],[nan1]]", b"nan", b'["nan","banana"]', b"[1e1000,-1e1000]", b"[1e308,1e308,-1e308,-1e308]", b"[[Infinity,-Infinity]]", b"[[1" + b"0" * 250 + b"e99,-1" + b"0" * 250 + b"e99]]", b'[{"a":Infinity,"b":-Infinity},{"a":Infinity,"b":-Infinity}]', b" " * 1048575 + b"[[nan],[nan]]", b" " * 1048570 + b"[[nan],[nan]]"):
     open(P, "wb").write(t)
-    for f in ("unique", "[.[],.[]]|unique", ".+.|unique", "[.,.]|unique", "sort", "sort_by(.a?)", "group_by(.)|length", "[min,max]", "map(.<1)", "map(.==.)", ".[0]==.[1]", "[.[0]<.[1],.[0]>=.[1]]", "[add]|unique", "{a:.,b:.}|.a==.b", "map(.a?)|unique", "[.[]|.v?]|sort"):
+    for f in ("unique", "[.[],.[]]|unique", ".+.|unique", "[.,.]|unique", "sort", "sort_by(.a?)", "group_by(.)|length", "[min,max]", "map(.<1)", "map(.==.)", ".[0]==.[1]", "[.[0]<.[1],.[0]>=.[1]]", "[add]|unique", "{a:.,b:.}|.a==.b", "map(.a?)|unique", "[.[]|.v?]|sort", "map(add)|[.,.]|unique", "[.[]|[.[0]?+.[1]?]]|[.,.]|unique", "map([.a?+.b?])|[.,.]|unique|length", "map(.a? += 1)|sort", "[.[]|\"\\(.)-\"]|unique"):
         for how in ("name", "stdin", "pipe"):
             x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", f, *([P] if how == "name" else [])], executable=b, capture_output=True, **({"input": t} if how == "pipe" else {"stdin": open(P, "rb")})) for b in (OLD, NEW))); F.append(f)
             if x != y: bad += 1; print("DIFFERENT", t[-40:], f, how, x, y)
