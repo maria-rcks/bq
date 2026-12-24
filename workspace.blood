@@ -1,5 +1,5 @@
 /// Two packages, because only a package's entry may provide the C library.
 Workspace {
     members: ["original", "jq"]
-    toolchain: "0.0.20"
+    toolchain: "0.0.22"
 }
