@@ -38,14 +38,16 @@ These always go to the original:
 - `def`, `reduce`, `foreach`, `try`, `label`, `?//`, comments, dates, `input`, `halt`, and any function that isn't in the list
 - operators and arguments that get several values at once, where jq's order decides which error is seen
 - comparing two arrays or objects that could both come from the same place in the input
-- sorting, grouping, `unique`, `min`, `max` and comparing two values from the input, when the input is a pipe or has `nan`, `Infinity` or a number beyond a double in it
-- patterns with the flag `i`, `\w`, `\d` or `$`, with more than one `*` or `+`, or with a choice in a repeated group
+- sorting, grouping, `unique`, `min`, `max` and comparing two values from the input, when there is a `nan`, `Infinity` or a number beyond a double in it
+- patterns with the flag `i`, when the input, the filter or a variable has one of eleven letters such as `ß` that jq matches with ASCII ones
+- both of these, when the input is a pipe that holds more than about 60 KB or isn't complete within a moment, because bq has to see all of it first
+- patterns with `\w`, `\d` or `$`, with more than one `*` or `+`, or with a choice in a repeated group
 - every other option, `-s` and `-R` among them, and every call when there is a `~/.jq`
 - everything on macOS
 
 ## Tests
 
-`test/run.sh` compares both programs on every pair and triple of operators without brackets, on random and on broken filters and data, on large files of JSON lines, on objects with many keys, on dates in every time zone, on endless filters, and on readers that leave early. `test/alone.sh` checks what happens without an original; it changes `/usr/bin`, so run it only in a throwaway container.
+`test/run.sh` compares both programs on every pair and triple of operators without brackets, on random and on broken filters and data, on large files of JSON lines, on objects with many keys, on dates in every time zone, on endless filters, and on readers that leave early. `test/jq_letters.py` tries every character of Unicode with the flag `i`. `test/alone.sh` checks what happens without an original; it changes `/usr/bin`, so run it only in a throwaway container.
 
 jq's own test files, run through the command line: bq passes the same 723 of 738 as Debian's jq. The others need things the command line can't do, or test what Debian's build changes. `test/jq_tests.sh` fetches them and runs them.
 
