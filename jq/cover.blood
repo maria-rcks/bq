@@ -5,6 +5,9 @@ namespace jq
 priv fn covered(cfg: Cli) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
     // Lines longer than its buffer jq cuts in the middle of characters.
     if cfg.raw_input { return false }
+    // What `-s` still prints when the input breaks off depends on the byte where jq's reader stands then:
+    // `1{` gives `[1]` before the error and `1 {` doesn't.
+    if cfg.slurp { return false }
     if !(cfg.show is .Run) || cfg.seq || !(cfg.input_mode is .Values) { return false }
     if cfg.color || (!cfg.monochrome && std.sys.Stdio.is_tty(1)) { return false }
     if !cfg.have_filter && !cfg.have_filter_file { return false }

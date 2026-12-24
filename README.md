@@ -29,7 +29,7 @@ Keep the original installed, and at version 1.7.1: other versions give other ans
 
 ## What it does itself
 
-Before it reads any input, bq decides whether it covers a call. If not, the process becomes the original, with the same arguments. It answers filters that are written plainly and use only what has been compared closely with jq: paths, pipes, `select`, `map`, `if`, `//`, objects and arrays, string formats, assignments to plain paths, `test`, `sub`, `gsub` and `scan` with simple patterns, and some 70 functions, with `-r`, `-j`, `-c`, `-s`, `-n`, `-e`, `-a`, `-S`, `-M`, `--tab`, `--indent`, `--arg`, `--argjson`, `--slurpfile` and `--rawfile`. `jq/sure.blood` has the rules.
+Before it reads any input, bq decides whether it covers a call. If not, the process becomes the original, with the same arguments. It answers filters that are written plainly and use only what has been compared closely with jq: paths, pipes, `select`, `map`, `if`, `//`, objects and arrays, string formats, assignments to plain paths, `test`, `sub`, `gsub` and `scan` with simple patterns, and some 70 functions, with `-r`, `-j`, `-c`, `-n`, `-e`, `-a`, `-S`, `-M`, `--tab`, `--indent`, `--arg`, `--argjson`, `--slurpfile` and `--rawfile`. `jq/sure.blood` has the rules.
 
 These always go to the original:
 
@@ -38,7 +38,7 @@ These always go to the original:
 - `def`, `reduce`, `foreach`, `try`, `label`, `?//`, comments, dates, `input`, `halt`, and any function that isn't in the list
 - operators and arguments that get several values at once, where jq's order decides which error is seen
 - comparing two arrays or objects that could both come from the same place in the input
-- every other option, `-R` among them, and every call when there is a `~/.jq`
+- every other option, `-s` and `-R` among them, and every call when there is a `~/.jq`
 - everything on macOS
 
 ## Tests

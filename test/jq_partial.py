@@ -430,6 +430,12 @@ for text in ("{", "def f: 1", "def length: 7;"):
     open(home + "/.jq", "w").write(text); x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", "length"], executable=b, input=D.encode(), capture_output=True, env=os.environ | {"HOME": home}) for b in (OLD, NEW))); F.append(text)
     if x != y: bad += 1; print("DIFFERENT with ~/.jq", text, x, y)
 shutil.rmtree(home)
+# input that breaks off or runs together, in every way three signs can
+import itertools
+for t in ("".join(p) for k in (1, 2, 3) for p in itertools.product('1n"{}[], \n', repeat=k)):
+    for a in (["-c", "."], ["-cs", "."]):
+        x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", *a], executable=b, input=t.encode(), capture_output=True) for b in (OLD, NEW))); F.append(t)
+        if x != y: bad += 1; print("DIFFERENT", a, repr(t), x, y)
 for a in (["-n", "$ARGS", "--jsonargs", "-ana"], ["-n", "$ARGS", "--args", "a"], [".", "--", "x"], ["-n", "$__prog_args"], ["-nr", "@text", "-c"]):
     x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", *a], executable=b, input=b"", capture_output=True) for b in (OLD, NEW))); F.append(a)
     if x != y: bad += 1; print("DIFFERENT", a, x, y)
