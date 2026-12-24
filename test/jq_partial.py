@@ -441,6 +441,10 @@ for odd in (b'{"id":8,"name":"del \x7f"}\n', b'{"id":8,"na\x7fme":1}\n', b'{"id"
         for g in (".name", ".", "select(.id>7)"):
             x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", g, P], executable=b, capture_output=True) for b in (OLD, NEW))); F.append(g)
             if x != y: bad += 1; print("DIFFERENT", odd, at, g, x[0], y[0], len(x[1]), len(y[1]), x[2][:100], y[2][:100])
+# searches that give up: an engine with a limit has to say so, and must not answer "not there"
+for f, t in (('test("(a|a)*$")', "a" * 21 + "c"), ('test("(?:a|a)*$")', "a" * 21 + "c"), ('test("(a|b|ab)*$")', "ab" * 20 + "c"), ('test("[a-z]+$")', "a" * 20000 + "! abc"), ('[scan("[a-z]+$")]', "a" * 20000 + "! abc"), ('sub("[a-z ]+$";"")|length', "a" * 20000 + "! abc"), *((g, "a" * 30 + "c") for g in ('sub("(a|a)*b|c";"X")', '[scan("(a|a)*b|c")]', 'select(test("(a|a)*b|c"))', 'test("(a|a)*b|c")', 'test("(a|aa){1,30}b|c")')), ('test("a*a*b|c")', "a" * 3000 + "c")):
+    x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", f], executable=b, input=('"' + t + '"').encode(), capture_output=True) for b in (OLD, NEW))); F.append(f)
+    if x != y: bad += 1; print("DIFFERENT", f, len(t), [str(v)[:90] for v in x + y])
 # every class of characters on every character there is
 import json
 EACH = json.dumps([chr(c) for c in range(1, 0x110000) if not 0xD800 <= c < 0xE000], ensure_ascii=False).encode()

@@ -466,19 +466,31 @@ priv fn known_text(nodes: Vec<Node>, vars: Vec<Var>, id: NodeId) -> Option<str> 
     }
 }
 
-/// What a pattern may be made of: plain characters, `.`, sets, `\s`, groups, choices, `^` where a branch
-/// begins and `$` where it ends, and one repeat after a character, a set, or a group that has no repeat in it.
-/// `empty` says whether it could match nothing. What is a letter or a digit, for `\w` and `\d`, depends on
-/// the version of Unicode, and jq's library also counts `²` as one; the others were compared on every character.
+/// How many ways a pattern leaves to try at one place: how many of its repeats are without end, and the product
+/// of all other choices.
+priv struct Ways { open: u64 = 0u64, others: u64 = 1u64 }
+
+/// The most other choices that are let through.
+priv const MOST_WAYS: u64 = 64u64
+
+/// What a pattern may be made of: plain characters, `.`, sets, `\s`, groups, choices, `^` where a branch begins,
+/// and one repeat after a character, a set, or a group that has neither a repeat nor a choice in it. `empty` says
+/// whether it could match nothing. What is a letter or a digit, for `\w` and `\d`, depends on the version of
+/// Unicode, and jq's library also counts `²` as one; the others were compared on every character.
+///
+/// jq's library tries one way after the other and gives up with an error after ten million at one place. Two
+/// repeats without end get there on 4,500 characters, so only one may be there. And `$` needs an engine here that
+/// works the same way, and says that nothing was found when it gives up. It is never used for these patterns.
 priv fn plain_pattern(re: str, mut empty: bool) -> bool {
     let v: [u8] = re
     if v.len > 400u64 { return false }
     let i: u64 = 0u64
-    if !plain_branches(v, mut i, mut empty, 0u64) { return false }
-    i == v.len
+    let ways: Ways = Ways {}
+    if !plain_branches(v, mut i, mut empty, mut ways, 0u64) { return false }
+    i == v.len && ways.open < 2u64 && ways.others <= MOST_WAYS && !regex.needs_pcre(re)
 }
 
-priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, depth: u64) -> bool {
+priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, mut ways: Ways, depth: u64) -> bool {
     if depth > 10u64 { return false }
     let some_empty: bool = false
     let branch_empty: bool = true
@@ -495,6 +507,7 @@ priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, depth: u64) -> bool
             if branch_empty { some_empty = true }
             branch_empty = true
             start = true
+            ways.others = std.num.min(ways.others * 2u64, 1_000u64)
             i += 1u64
             continue
         }
@@ -505,12 +518,7 @@ priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, depth: u64) -> bool
             if i >= v.len || v[i] == ')' || v[i] == '|' { return false }
             continue
         }
-        if c == '$' {
-            i += 1u64
-            if i < v.len && v[i] != ')' && v[i] != '|' { return false }
-            start = false
-            continue
-        }
+        if c == '$' { return false }
         start = false
         let nothing: bool = false
         let repeats: bool = true
@@ -526,8 +534,8 @@ priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, depth: u64) -> bool
                 }
             }
             let from: u64 = i
-            if !plain_branches(v, mut i, mut nothing, depth + 1u64) || at_or_zero(v, i) != ')' { return false }
-            for k in from..i { if v[k] == '*' || v[k] == '+' || v[k] == '?' || v[k] == '{' || v[k] == '^' || v[k] == '$' { repeats = false } }
+            if !plain_branches(v, mut i, mut nothing, mut ways, depth + 1u64) || at_or_zero(v, i) != ')' { return false }
+            for k in from..i { if v[k] == '*' || v[k] == '+' || v[k] == '?' || v[k] == '{' || v[k] == '^' || v[k] == '|' { repeats = false } }
             if nothing { repeats = false }
             i += 1u64
         } else if c == '[' {
@@ -571,6 +579,8 @@ priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, depth: u64) -> bool
         if q == '*' || q == '+' || q == '?' || q == '{' {
             if !repeats { return false }
             if q == '*' || q == '?' { nothing = true }
+            if q == '*' || q == '+' { ways.open += 1u64 }
+            if q == '?' { ways.others = std.num.min(ways.others * 2u64, 1_000u64) }
             i += 1u64
             if q == '{' {
                 let numbers: [u64; 2] = [0u64, 0u64]
@@ -583,6 +593,7 @@ priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, depth: u64) -> bool
                     break
                 }
                 if at_or_zero(v, i) != '}' || numbers[0] == 0u64 || numbers[0] > 100u64 || (n == 1u64 && numbers[1] < numbers[0]) { return false }
+                if n == 1u64 && numbers[1] == 999u64 { ways.open += 1u64 } else if n == 1u64 { ways.others = std.num.min(ways.others * (numbers[1] - numbers[0] + 1u64), 1_000u64) }
                 i += 1u64
             }
             let after: u8 = at_or_zero(v, i)
