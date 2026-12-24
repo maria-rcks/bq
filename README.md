@@ -3,16 +3,16 @@
   <img src="logo/wordmark-light.svg" alt="bq" height="56">
 </picture>
 
-`jq` for Linux, written in [Blood](https://blood-lang.org). Most of it began as `bjq` by [Anomaly](https://github.com/anomalyco/blood), the makers of Blood. It follows jq 1.7.1 in Debian's build: the same output, messages and exit codes, only sooner. What it isn't sure of, it leaves to the original.
+`jq` for Linux, written in [Blood](https://blood-lang.org) and built on Anomaly's [`bjq`](https://github.com/anomalyco/blood). It follows jq 1.7.1 in Debian's build: the same output, messages and exit codes, only sooner. What it isn't sure of, it leaves to the original.
 
 ## How much faster
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" alt="Read one field of a small file: bq 1.1 ms, jql 1.8 ms, jj 3.0 ms, jq 1.8 3.1 ms, jaq 3.8 ms, jq 1.7 4.0 ms, gojq 5.5 ms, xq 5.6 ms, yq 9.9 ms. Read a field of each line, 100 MB: bq 102 ms, jsift 112 ms, jql 836 ms, jaq 1.8 s, jq 1.7 1.8 s, jq 1.8 1.8 s, xq 1.9 s, gojq 8.0 s. Pick objects from 100 MB: bq 217 ms, jq 1.7 3.4 s, jaq 3.6 s, jq 1.8 3.7 s, gojq 4.8 s. Group and count, 100 MB: bq 146 ms, jaq 4.7 s, gojq 5.9 s, jq 1.7 8.9 s, jq 1.8 9.2 s, xq 11 s. Print one object of 100 MB: bq 345 ms, jj 515 ms, jaq 3.9 s, jq 1.7 5.5 s, jq 1.8 6.4 s. Count the items of 100 MB: rq 99 ms, bq 121 ms, jj 253 ms, jaq 2.2 s, jq 1.7 3.5 s, jq 1.8 4.0 s, gojq 4.0 s, xq 4.3 s." width="760">
+  <img src="docs/numbers-light.svg" alt="Read one field of a small file: bq 553 µs, jql 720 µs, bjq 748 µs, jj 1.0 ms, jq 1.8 1.5 ms, jaq 1.7 ms, gojq 1.9 ms, jq 1.7 2.0 ms. Read a field of each line, 100 MB: bq 36 ms, jsift 46 ms, bjq 131 ms, jql 742 ms, jq 1.7 1.3 s, jq 1.8 1.4 s, jaq 1.5 s, xq 1.5 s. Pick objects from 100 MB: bjq 177 ms, bq 186 ms, jq 1.7 2.4 s, jq 1.8 2.6 s, gojq 3.1 s, jaq 3.2 s, xq 4.4 s. Group and count, 100 MB: bjq 118 ms, bq 131 ms, jaq 3.2 s, gojq 3.6 s, jq 1.7 5.4 s, jq 1.8 5.5 s. Print one object of 100 MB: bq 246 ms, jj 405 ms, bjq 1.9 s, jaq 2.6 s, jq 1.7 3.9 s, jq 1.8 4.1 s. Count the items of 100 MB: rq 80 ms, bq 110 ms, bjq 111 ms, jj 207 ms, jq 1.7 2.3 s, gojq 2.8 s, jq 1.8 2.8 s, xq 3.2 s." width="760">
 </picture>
 
-Fastest in 42 of 55 tests, tied in 4, behind in 9. Behind are counting the keys of one huge object and the items of a large array, where rq is ahead, reading one field from 1 GB of lines (jsift) and printing 100 MB nested 120 levels deep (jj). All files were in memory, not on a disk.
+Fastest in 22 of 55 tests, tied in 23, behind in 10. Behind are counting the keys of one huge object and the items of a large array (rq), picking from 100 MB of piped lines (jsift), and two where values are grouped (bjq). All files were in memory, not on a disk.
 
 [All tests](docs/numbers.md)
 
