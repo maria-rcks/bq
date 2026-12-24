@@ -327,7 +327,7 @@ priv fn direct_at(
             if !whole || skip_json_space(data, end) == data.len {
                 if clean_end != 0 {
                     flush(mut ctx)?
-                    ctx.out.push_bytes(data[at..clean_end])
+                    write_through(mut ctx.out, data[at..clean_end], ctx.to_file)?
                     if !(ctx.style is .Join) { ctx.out.push_byte('\n') }
                     flush(mut ctx)?
                 }

@@ -368,11 +368,16 @@ priv fn plainly_evaluated(nodes: Vec<Node>, vars: Vec<Var>, flow: Vec<Flow>) -> 
     if weighs_values(nodes, vars) {
         // A `nan` could come out of these, out of a sum too: of `Infinity` and `-Infinity`, or of numbers so
         // large that they become that on the way.
+        let read_as: i64 = 0i64
         for node in nodes {
-            if node is .Binary { op: .Sub | .Mul | .Div | .Mod, .. } || node is .Assign { op: .Add | .Sub | .Mul | .Div | .Mod, .. } || node is .Call { op: .Add | .Sqrt | .Tonumber, .. } { return false }
+            if node is .Binary { op: .Sub | .Mul | .Div | .Mod, .. } || node is .Assign { op: .Add | .Sub | .Mul | .Div | .Mod, .. } || node is .Call { op: .Add | .Sqrt, .. } { return false }
+            if node is .Call { op: .Tonumber, .. } { read_as += 1i64 }
+            if of_digits(nodes, vars, node) { read_as -= 1i64 }
             if node is .Binary { op: .Add, left, right } { if !surely_text(nodes, left, 0u64) && !surely_text(nodes, right, 0u64) { return false } }
             if node is .Var { index } { if !plain_var(vars[index].value) { return false } }
         }
+        // A text such as "nan" is a number to `tonumber` too.
+        if read_as != 0i64 { return false }
     }
     let cuts: bool = false
     for node in nodes { if node is .Slice | .DynSlice { cuts = true } }
@@ -391,7 +396,8 @@ priv fn plainly_evaluated(nodes: Vec<Node>, vars: Vec<Var>, flow: Vec<Flow>) -> 
                 },
             },
             // The same with `(a, b) | c`: jq is through with the first value before it looks at the second.
-            .Pipe { left, right } => !fails_late(nodes, left, 0u64) || calm(nodes, right, 0u64),
+            // And behind `..` ours may take a step for all values before it takes the next.
+            .Pipe { left, right } => (!fails_late(nodes, left, 0u64) || calm(nodes, right, 0u64)) && (!everywhere(nodes, left, 0u64) || calm_on(nodes, right, false, 0u64)),
             .Object { entries } => {
                 let ok: bool = true
                 for e in entries {
@@ -445,15 +451,19 @@ priv fn surely_number(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
 /// out or come from the command line; so must the flags.
 priv fn plain_regex(nodes: Vec<Node>, vars: Vec<Var>, flow: Vec<Flow>, call: RegexCall) -> bool {
     let .Some(pattern) = known_text(nodes, vars, call.pattern) else { return false }
+    let folds: bool = false
     if call.flags is .Some(f) {
         let .Some(flags) = known_text(nodes, vars, f) else { return false }
-        // Without regard to case jq's library knows more than letters in two sizes: `ss` finds `ß`, `ff` the
-        // one character for both, `k` the sign for Kelvin. So `i` is jq's.
-        if !(flags == "" || flags == "g") { return false }
+        // What `i` does to letters outside ASCII is looked after by [[folds_letters]] and those who ask it.
+        if !(flags == "" || flags == "g" || flags == "i" || flags == "gi" || flags == "ig") { return false }
+        folds = flags.contains("i")
     }
     if call.replace is .Some(r) { if multiple(flow, r) { return false } }
     let empty: bool = false
-    if !plain_pattern(pattern, mut empty) { return false }
+    if !plain_pattern(pattern, folds, mut empty) { return false }
+    // Every branch is looked for anew behind each match, and one with a repeat without end may look through all
+    // the rest each time. jq knows shortcuts there that this program doesn't.
+    if !(call.op is .Test) && pattern.contains("|") && (pattern.contains("*") || pattern.contains("+") || pattern.contains(",}")) { return false }
     // Where jq goes on after an empty match is its own way.
     call.op is .Test || !empty
 }
@@ -481,13 +491,15 @@ priv const MOST_WAYS: u64 = 64u64
 /// jq's library tries one way after the other and gives up with an error after ten million at one place. Two
 /// repeats without end get there on 4,500 characters, so only one may be there. And `$` needs an engine here that
 /// works the same way, and says that nothing was found when it gives up. It is never used for these patterns.
-priv fn plain_pattern(re: str, mut empty: bool) -> bool {
+priv fn plain_pattern(re: str, folds: bool, mut empty: bool) -> bool {
     let v: [u8] = re
     if v.len > 400u64 { return false }
     let i: u64 = 0u64
     let ways: Ways = Ways {}
     if !plain_branches(v, mut i, mut empty, mut ways, 0u64) { return false }
-    i == v.len && ways.open < 2u64 && ways.others <= MOST_WAYS && !regex.needs_pcre(re)
+    // With `i` a letter can stand for a few more things, each of which counts as a try.
+    let most: u64 = if folds && ways.open > 0u64 { MOST_WAYS / 4u64 } else { MOST_WAYS }
+    i == v.len && ways.open < 2u64 && ways.others <= most && !regex.needs_pcre(re)
 }
 
 priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, mut ways: Ways, depth: u64) -> bool {
@@ -495,9 +507,14 @@ priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, mut ways: Ways, dep
     let some_empty: bool = false
     let branch_empty: bool = true
     let start: bool = true
+    // Branches are tried one after the other, so their ways add up; what surrounds the group multiplies them.
+    let around: u64 = ways.others
+    let before: u64 = 0u64
+    ways.others = 1u64
     loop {
         if i >= v.len || v[i] == ')' {
             if start { return false }
+            ways.others = std.num.min(around * (before + ways.others), 1_000u64)
             empty = some_empty || branch_empty
             return true
         }
@@ -507,7 +524,8 @@ priv fn plain_branches(v: [u8], mut i: u64, mut empty: bool, mut ways: Ways, dep
             if branch_empty { some_empty = true }
             branch_empty = true
             start = true
-            ways.others = std.num.min(ways.others * 2u64, 1_000u64)
+            before = std.num.min(before + ways.others, 1_000u64)
+            ways.others = 1u64
             i += 1u64
             continue
         }
@@ -738,6 +756,38 @@ priv fn calm(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
     }
 }
 
+/// The same with more that can't fail: steps with a `?`, conditions, and names looked up in what is surely an
+/// object, which `object` says of the value that comes in.
+priv fn calm_on(nodes: Vec<Node>, id: NodeId, object: bool, depth: u64) -> bool {
+    if depth > 200u64 { return false }
+    let next: u64 = depth + 1u64
+    match nodes[id.raw] {
+        .Field { optional, .. } => optional || object,
+        .Index { optional, .. } | .Iterate { optional } => optional,
+        .Pipe { left, right } => calm_on(nodes, left, object, next) && calm_on(nodes, right, stays_object(nodes, left, object, next), next),
+        .Comma { left, right } => calm_on(nodes, left, object, next) && calm_on(nodes, right, object, next),
+        .Array { body: .Some(b) } => calm_on(nodes, b, object, next),
+        .Binary { op: .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or | .Alt, left, right } => calm_on(nodes, left, object, next) && calm_on(nodes, right, object, next),
+        .Call { op: .Select, arg: .Some(arg) } => calm_on(nodes, arg, object, next),
+        .Object { entries } => {
+            for e in entries { if e.key is .Expr { .. } || !calm_on(nodes, e.value, object, next) { return false } }
+            true
+        },
+        _ => calm(nodes, id, next),
+    }
+}
+
+/// Whether what comes out of `id` is an object for certain.
+priv fn stays_object(nodes: Vec<Node>, id: NodeId, object: bool, depth: u64) -> bool {
+    if depth > 200u64 { return false }
+    match nodes[id.raw] {
+        .Object { .. } | .Call { op: .Objects, .. } => true,
+        .Identity | .Call { op: .Select, .. } => object,
+        .Pipe { left, right } => stays_object(nodes, right, stays_object(nodes, left, object, depth + 1u64), depth + 1u64),
+        _ => false,
+    }
+}
+
 /// Whether `id` has a `,` with something behind it that can end in an error, or a `..` whose later values can.
 priv fn fails_late(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
     if depth > 200u64 { return true }
@@ -773,10 +823,21 @@ priv fn never_nan(nodes: Vec<Node>, vars: Vec<Var>, id: NodeId, depth: u64) -> b
     match nodes[id.raw] {
         .Literal { value } => !(value is .List { .. } || value is .Object),
         .Var { index } => plain_var(vars[index].value),
-        .Pipe { right, .. } => never_nan(nodes, vars, right, depth + 1u64),
+        .Pipe { right, .. } => of_digits(nodes, vars, nodes[id.raw]) || never_nan(nodes, vars, right, depth + 1u64),
         .Call { op, .. } => op is .Length | .Utf8bytelength | .Tostring | .Tojson | .Type | .Not | .AsciiDowncase | .AsciiUpcase | .Has | .Contains | .Inside | .Startswith | .Endswith | .Any | .All | .InStream | .Join,
         _ => false,
     }
+}
+
+/// Whether `node` is `$name | tonumber` for a text from the command line that is a whole number.
+priv fn of_digits(nodes: Vec<Node>, vars: Vec<Var>, node: Node) -> bool {
+    let .Pipe { left, right } = node else { return false }
+    if !(nodes[right.raw] is .Call { op: .Tonumber, .. }) { return false }
+    let .Var { index } = nodes[left.raw] else { return false }
+    let .Str { value } = vars[index].value else { return false }
+    let v: [u8] = value
+    for c in v { if !digit(c) { return false } }
+    v.len > 0u64 && v.len < 16u64 && (v[0] != '0' || v.len == 1u64)
 }
 
 /// A value from the command line that is a text, a truth value or a number made of digits.
@@ -805,25 +866,107 @@ priv fn surely_text(nodes: Vec<Node>, id: NodeId, depth: u64) -> bool {
 /// not with `Infinity`. In a text none of it means anything, but that isn't looked at: saying yes too often
 /// only costs time.
 priv fn may_hold_odd_number(v: [u8]) -> bool {
+    // Bytes with digits or points only, 32 at a time: 300 digits in a row fill at least seven of those.
+    let full: u64 = 0u64
     let i: u64 = 0u64
-    loop {
-        // Both words have an `n` in them.
-        i = std.bytes.find_byte2(v, i, v.len, 'n', 'N')
+    if odd_at(v, 0u64) { return true }
+    i = 1u64
+    while i + 33u64 <= v.len {
+        let x: simd<u8, 32> = std.simd.u8x32.load(v, i)
+        let low: simd<u8, 32> = x | std.simd.u8x32.splat(32u8)
+        let before: simd<u8, 32> = std.simd.u8x32.load(v, i - 1u64)
+        let after: simd<u8, 32> = std.simd.u8x32.load(v, i + 1u64) | std.simd.u8x32.splat(32u8)
+        let figures: u32 = ((std.simd.u8x32.wrapping_sub(x, std.simd.u8x32.splat('0')) < std.simd.u8x32.splat(10u8)) | (x == std.simd.u8x32.splat('.'))).bitmask()
+        let words: u32 = ((low == std.simd.u8x32.splat('n')) & ((after == std.simd.u8x32.splat('a')) | (after == std.simd.u8x32.splat('f')))).bitmask()
+        let powers: u32 = ((low == std.simd.u8x32.splat('e')) & ((std.simd.u8x32.wrapping_sub(before, std.simd.u8x32.splat('0')) < std.simd.u8x32.splat(10u8)) | (before == std.simd.u8x32.splat('.')))).bitmask()
+        let found: u32 = words | powers
+        while found != 0u32 {
+            if odd_at(v, i + found.trailing_zeros().to_u64()) { return true }
+            found &= found - 1u32
+        }
+        if figures == 0xffff_ffffu32 { full += 1u64; if full >= 7u64 { return true } } else { full = 0u64 }
+        i += 32u64
+    }
+    while i < v.len { if odd_at(v, i) { return true }; i += 1u64 }
+    false
+}
+
+/// Whether the letter at `i` is the first `n` of `nan`, the `n` of `inf` or `infinity`, or the `e` of a power of
+/// ten with three digits.
+priv fn odd_at(v: [u8], i: u64) -> bool {
+    let c: u8 = at_or_zero(v, i) | 32u8
+    if c == 'n' {
+        return (word_at(v, i, "nan") && (i == 0u64 || !starts_word(v[i - 1u64]))) || (i > 0u64 && (word_at(v, i - 1u64, "inf") || word_at(v, i - 1u64, "infinity")) && (i == 1u64 || !starts_word(v[i - 2u64])))
+    }
+    if c != 'e' || i == 0u64 || !(digit(v[i - 1u64]) || v[i - 1u64] == '.') { return false }
+    let sign: u8 = at_or_zero(v, i + 1u64)
+    let from: u64 = if sign == '+' || sign == '-' { i + 2u64 } else { i + 1u64 }
+    digit(at_or_zero(v, from)) && digit(at_or_zero(v, from + 1u64)) && digit(at_or_zero(v, from + 2u64))
+}
+
+/// The letters outside ASCII that jq's library takes for one or more ASCII letters when a pattern has the flag
+/// `i`: `ß`, `ſ`, `ẞ`, the sign for Kelvin, and `ﬀ` to `ﬆ`. No other character is touched by an ASCII pattern;
+/// `test/jq_letters.py` tries them all.
+priv fn folding_letter(c: u32) -> bool { c == 0xdfu32 || c == 0x17fu32 || c == 0x1e9eu32 || c == 0x212au32 || (c >= 0xfb00u32 && c <= 0xfb06u32) }
+
+/// Whether one of them is in `v`, a JSON text, as it is or as `\\u017f`.
+priv fn may_hold_folding_letter(v: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < v.len {
+        while i + 32u64 <= v.len {
+            let x: simd<u8, 32> = std.simd.u8x32.load(v, i)
+            let m: u32 = ((x >= std.simd.u8x32.splat(128u8)) | (x == std.simd.u8x32.splat(92u8))).bitmask()
+            if m != 0u32 { i += m.trailing_zeros().to_u64(); break }
+            i += 32u64
+        }
         if i >= v.len { break }
-        if (word_at(v, i, "nan") && (i == 0u64 || !starts_word(v[i - 1u64]))) || (i > 0u64 && (word_at(v, i - 1u64, "inf") || word_at(v, i - 1u64, "infinity")) && (i == 1u64 || !starts_word(v[i - 2u64]))) { return true }
+        let a: u8 = at_or_zero(v, i + 1u64)
+        let b: u8 = at_or_zero(v, i + 2u64)
+        let found: bool = match v[i] {
+            0xc3u8 => a == 0x9fu8,
+            0xc5u8 => a == 0xbfu8,
+            0xe1u8 => a == 0xbau8 && b == 0x9eu8,
+            0xe2u8 => a == 0x84u8 && b == 0xaau8,
+            0xefu8 => a == 0xacu8 && b >= 0x80u8 && b <= 0x86u8,
+            92u8 => a == 'u' && folding_letter(four_digits(v, i + 2u64)),
+            _ => false,
+        }
+        if found { return true }
         i += 1u64
     }
-    let run: u64 = 0u64
-    for k in 0u64..v.len {
-        if digit(v[k]) { run += 1u64; if run >= 300u64 { return true }; continue }
-        if (v[k] == 'e' || v[k] == 'E') && run > 0u64 {
-            let sign: u8 = at_or_zero(v, k + 1u64)
-            let from: u64 = if sign == '+' || sign == '-' { k + 2u64 } else { k + 1u64 }
-            if digit(at_or_zero(v, from)) && digit(at_or_zero(v, from + 1u64)) && digit(at_or_zero(v, from + 2u64)) { return true }
-        }
-        if v[k] != '.' { run = 0u64 }
-    }
     false
+}
+
+/// The number that four hexadecimal digits at `at` stand for, or 0.
+priv fn four_digits(v: [u8], at: u64) -> u32 {
+    let n: u32 = 0u32
+    for k in 0u64..4u64 {
+        let c: u8 = at_or_zero(v, at + k)
+        let low: u8 = c | 32u8
+        if digit(c) { n = n * 16u32 + (c - '0').to_u32() } else if low >= 'a' && low <= 'f' { n = n * 16u32 + (low - 'a').to_u32() + 10u32 } else { return 0u32 }
+    }
+    n
+}
+
+/// Whether a pattern in the filter has the flag `i`. Then the letters above mustn't come up anywhere.
+priv fn folds_letters(nodes: Vec<Node>, vars: Vec<Var>) -> bool {
+    for node in nodes { if node is .Regex { call } { if call.flags is .Some(f) { if known_text(nodes, vars, f) is .Some(flags) { if flags.contains("i") { return true } } } } }
+    false
+}
+
+priv fn is_ascii(v: [u8]) -> bool {
+    for c in v { if c > 127u8 { return false } }
+    true
+}
+
+/// Whether neither the variables of the command line nor the environment can bring in anything but ASCII.
+priv fn brings_only_ascii(nodes: Vec<Node>, vars: Vec<Var>) -> bool {
+    for node in nodes { if node is .EnvVar { .. } || node is .Call { op: .Env, .. } { return false } }
+    for i in 0u64..vars.len() {
+        let fine: bool = match vars[i].value { .Str { value } => is_ascii(value), .Number { .. } | .Bool { .. } | .Null => true, _ => false }
+        if !fine { return false }
+    }
+    true
 }
 
 /// A letter that makes what follows a part of a longer word. jq also reads `snan`.
@@ -838,12 +981,12 @@ priv fn word_at(v: [u8], at: u64, word: str) -> bool {
 }
 
 /// How much of the input is looked at together, and how much of it once more with what follows.
-priv const LOOKED_AT: u64 = 1_048_576u64
+priv const LOOKED_AT: u64 = 131_072u64
 priv const AGAIN: u64 = 400u64
 
-/// Looks through the whole input for such numbers before anything is done with it. True as well when that can't
-/// be done: a pipe can only be read once, and waiting for its end could mean waiting for ever.
-priv fn input_may_hold_odd_number(files: Vec<Input>) -> bool needs { std.sys.Fs, original.HostSys } {
+/// Looks through the whole input for such numbers, or such letters, before anything is done with it. True as well
+/// when that can't be done: a pipe can only be looked into as far as it holds everything already.
+priv fn input_may_decide(files: Vec<Input>, numbers: bool, letters: bool) -> bool needs { std.sys.Fs, original.HostSys } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     if files.len() > 0u64 {
         let .File { path } = files[0] else { return true }
@@ -854,14 +997,17 @@ priv fn input_may_hold_odd_number(files: Vec<Input>) -> bool needs { std.sys.Fs,
                 let n: u64 = std.sys.Fs.read_at(handle, at, LOOKED_AT, mut buf)?
                 if n == 0u64 { break false }
                 at += n
-                if may_hold_odd_number(buf.view_of()) { break true }
+                if (numbers && may_hold_odd_number(buf.view_of())) || (letters && may_hold_folding_letter(buf.view_of())) { break true }
                 if buf.len() > AGAIN { buf.consume(buf.len() - AGAIN) }
             }
         } catch { std.sys.IoError { .. } => true }
         std.sys.Fs.close_quiet(move handle)
         return found
     }
-    let start: i64 = try { original.HostSys.lseek(0i32, 0i64, 1i32)? } catch { std.os.Errno { .. } => return true }
+    let start: i64 = try { original.HostSys.lseek(0i32, 0i64, 1i32)? } catch { std.os.Errno { .. } => {
+        let .Some(all) = original.whole_pipe() else { return true }
+        return (numbers && may_hold_odd_number(all.view_of())) || (letters && may_hold_folding_letter(all.view_of()))
+    } }
     let found: bool = try {
         loop {
             let was: u64 = buf.len()
@@ -869,7 +1015,7 @@ priv fn input_may_hold_odd_number(files: Vec<Input>) -> bool needs { std.sys.Fs,
             let n: i64 = original.HostSys.read(0i32, mut buf.slice_mut(was, was + LOOKED_AT), LOOKED_AT)?
             buf.truncate(was + n.to_u64())
             if n == 0i64 { break false }
-            if may_hold_odd_number(buf.view_of()) { break true }
+            if (numbers && may_hold_odd_number(buf.view_of())) || (letters && may_hold_folding_letter(buf.view_of())) { break true }
             if buf.len() > AGAIN { buf.consume(buf.len() - AGAIN) }
         }
     } catch { std.os.Errno { .. } => true }

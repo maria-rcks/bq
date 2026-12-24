@@ -12,6 +12,7 @@ echo "== jq_zones.py"; python3 test/jq_zones.py /usr/bin/jq "$n" || bad=1
 echo "== jq_order.py"; python3 test/jq_order.py /usr/bin/jq "$n" 8 100 || bad=1
 echo "== jq_wrong.py"; python3 test/jq_wrong.py /usr/bin/jq "$n" "$s" 4 || bad=1
 echo "== jq_partial.py"; python3 test/jq_partial.py /usr/bin/jq "$n" || bad=1
+echo "== jq_letters.py"; python3 test/jq_letters.py /usr/bin/jq || bad=1
 echo "== jq_count.py"; python3 test/jq_count.py /usr/bin/jq "$n" || bad=1
 echo "== jq_flow.py"; python3 test/jq_flow.py /usr/bin/jq "$n" || bad=1
 echo "== jq_loops.py"; python3 test/jq_loops.py /usr/bin/jq "$n" || bad=1
