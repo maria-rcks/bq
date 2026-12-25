@@ -243,14 +243,17 @@ priv fn fast_plan_at(
 priv fn fast_plan_at_mode(
     mut out: std.bytes.Bytes, mut slots: Vec<Span>, mut dup: DupScratch, data: [u8], at: u64, plan: FastPlan, fmt: Format, style: EmitStyle, defer_clean: bool,
 ) -> StepOutcome {
-    let use_defer: bool = defer_clean && (plan.emit is EmitKind.WholeObject) && (plan.pred_root is .Some) && fmt.compact && !fmt.sorted
+    let selecting: bool = (plan.emit is EmitKind.WholeObject) && (plan.pred_root is .Some) && fmt.compact && !fmt.sorted
+    let use_defer: bool = defer_clean && selecting
     let track: CleanTrack = if use_defer { CleanTrack.Ignore } else { plan.clean_track }
     let st: WalkState = WalkState { present: 0, plain: 0, clean: true, dup_ok: true }
     let end: u64 = match fast_match_at_track(data, at, plan, track, mut slots, mut st, mut dup) {
         StepOutcome.Emitted { end, .. } => end,
         other => return other,
     }
-    if use_defer {
+    // A selected object with whitespace or noncanonical escapes still has a direct
+    // compact representation. The identity writer rechecks keys and rejects duplicates.
+    if selecting && (use_defer || !st.clean) {
         let span_end: u64 = 0u64
         let res: StepOutcome = fast_identity_compact_at(mut out, mut dup, data, at, false, style, mut span_end)
         if res is StepOutcome.Emitted { .. } && span_end != 0u64 {
@@ -796,7 +799,16 @@ priv fn fast_doc_at(
         } else { StepOutcome.Fallback },
         DocFast.Keys { sorted } => fast_keys_at(mut out, mut dup, data, at, sorted, fmt, style),
         DocFast.SortNums { unique } => fast_sort_nums_at(mut out, data, at, unique, fmt, style),
-        DocFast.RecurseKind { mask } => fast_recurse_kind_at(mut out, mut dup, data, at, eof, style, mask),
+        DocFast.RecurseKind { .. } | DocFast.RecurseCount { .. } => {
+            let mask: u8 = if plan is .RecurseKind { mask } { mask } else { 0u8 }
+            let count: u64 = 0u64
+            let result = fast_recurse_kind_at(mut out, mut dup, data, at, eof, style, mask, mut count)
+            if count > 0u64 {
+                out.push_u64(count)
+                if !(style is .Join) { out.push_byte(10u8) }
+            }
+            result
+        },
         DocFast.MapNum { op, rhs, rint, is_int, wrap } => if eof { fast_map_num_at(mut out, data, at, op, rhs, rint, is_int, wrap, style) } else { .Fallback },
     }
 }

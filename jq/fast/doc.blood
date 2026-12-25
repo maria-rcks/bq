@@ -693,7 +693,7 @@ priv fn fast_keys_at(
 
 @overflow(wrap)
 priv fn fast_recurse_kind_at(
-    mut out: std.bytes.Bytes, mut dup: DupScratch, data: [u8], at: u64, eof: bool, style: EmitStyle, mask: u8,
+    mut out: std.bytes.Bytes, mut dup: DupScratch, data: [u8], at: u64, eof: bool, style: EmitStyle, mask: u8, mut count: u64,
 ) -> StepOutcome {
     let n: u64 = data.len
     if at >= n { return StepOutcome.Fallback }
@@ -701,8 +701,10 @@ priv fn fast_recurse_kind_at(
     let join: bool = style is EmitStyle.Join
     let saved: u64 = out.len()
     let c0: u8 = data[at]
+    let count_only: bool = mask == 0u8
     let strack: CleanTrack = if (mask & 4u8) != 0u8 { CleanTrack.Track } else { CleanTrack.Ignore }
     if c0 != '{' && c0 != '[' {
+        if count_only { return StepOutcome.Fallback }
         let bit: u8 = if c0 == '"' { 8u8 } else if c0 == 'n' { 1u8 } else if c0 == 't' || c0 == 'f' { 2u8 } else { 4u8 }
         if (mask & bit) != 0u8 { let d: u64 = 0u64; return fast_identity_compact_at(mut out, mut dup, data, at, eof, style, mut d) }
         let esc: bool = false
@@ -715,7 +717,7 @@ priv fn fast_recurse_kind_at(
     loop {
         match mode {
             .Value => {
-                if visited >= 1000000u64 { out.truncate(saved); return StepOutcome.Fallback }
+                if !count_only && visited >= 1000000u64 { out.truncate(saved); return StepOutcome.Fallback }
                 visited += 1u64
                 i = skip_ws_fast(data, i)
                 if i >= n { out.truncate(saved); return StepOutcome.Fallback }
@@ -761,6 +763,12 @@ priv fn fast_recurse_kind_at(
                 i += 1u64; mode = .Value
             },
             .After => {
+                // Count the root and every value, never keys. Commit only once all
+                // containers have closed and duplicate checks have succeeded.
+                if depth == 0u64 && count_only {
+                    count += visited
+                    return StepOutcome.Emitted { end: i, truthy: true }
+                }
                 if depth == 0u64 { return if emitted { StepOutcome.Emitted { end: i, truthy: last_truthy } } else { StepOutcome.Skipped { end: i } } }
                 i = skip_ws_fast(data, i)
                 if i >= n { out.truncate(saved); return StepOutcome.Fallback }

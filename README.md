@@ -3,11 +3,13 @@
   <img src="logo/wordmark-light.svg" alt="bq" height="56">
 </picture>
 
-`jq` for Linux, written in [Blood](https://blood-lang.org) and built on Anomaly's [`bjq`](https://github.com/anomalyco/blood): the same output and exit codes as jq 1.7.1, in less time. Calls that it isn't sure about go to the original.
+`jq` for Linux, written in [Blood](https://blood-lang.org) and built on Anomaly's [`bjq`](https://github.com/anomalyco/blood): the same output and exit codes as jq 1.7.1, in less time. The default build sends calls it cannot handle to the original.
 
 **Known fault:** `--slurpfile` and `--rawfile` can lose what comes from a pipe, such as `<(...)`, without a message. Read from a file until it is fixed.
 
 ## How much faster
+
+These figures describe the earlier compatibility build.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
@@ -20,9 +22,10 @@ Fastest in 22 of 55 tests, tied in 23, behind in 10. Behind are the keys of one 
 
 ```sh
 ./build        # needs Blood 0.0.22, clang 16 or newer, lld and musl-tools; makes out/jq
+./build --standalone  # makes out/standalone/jq
 ```
 
-Put it in a folder that comes first on `PATH`, and leave the original in `/usr/bin`, at version 1.7.1. It runs on x86-64 with AVX2.
+Both builds need x86-64 with AVX2. Keep jq 1.7.1 in `/usr/bin` for the default build. The standalone build runs without jq and supports a subset of its language. See the [limitations](docs/guide.md#standalone).
 
 [In detail](docs/guide.md)
 

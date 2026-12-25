@@ -1,0 +1,8 @@
+namespace jq.native
+
+/// An entry point without the compatibility launcher.
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc, original.HostSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        jq.standalone()
+    }
+}

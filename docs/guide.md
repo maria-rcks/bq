@@ -9,7 +9,7 @@ You need Linux on x86-64 with a processor that has AVX2, [Blood](https://blood-l
 test/run.sh      # compares it with /usr/bin/jq, which should be jq 1.7.1
 ```
 
-Keep the original installed, and at version 1.7.1: other versions give other answers in places. bq looks for it in `/usr/bin` and a few other usual folders, or at the absolute path in `BLOOD_JQ_ORIGINAL`. With `BLOOD_TOOLS_OFF=1` every call goes to the original.
+For the default build, keep the original installed, and at version 1.7.1: other versions give other answers in places. bq looks for it in `/usr/bin` and a few other usual folders, or at the absolute path in `BLOOD_JQ_ORIGINAL`. With `BLOOD_TOOLS_OFF=1` every call goes to the original.
 
 ## What it does itself
 
@@ -34,3 +34,11 @@ These always go to the original:
 `test/run.sh` compares both programs on every pair and triple of operators without brackets, on random and on broken filters and data, on large files of JSON lines, on objects with many keys, on dates in every time zone, on endless filters, and on readers that leave early. `test/jq_letters.py` tries every character of Unicode with the flag `i`. `test/alone.sh` checks what happens without an original; it changes `/usr/bin`, so run it only in a throwaway container.
 
 jq's own test files, run through the command line: bq passes the same 723 of 738 as Debian's jq. The others need things the command line can't do, or test what Debian's build changes. `test/jq_tests.sh` fetches them and runs them.
+
+## Standalone
+
+Run `./build --standalone` for `out/standalone/jq`. This build never invokes the original jq. It ignores `BLOOD_TOOLS_OFF` and `BLOOD_JQ_ORIGINAL`.
+
+The Blood parser and evaluator run directly. For example, try `out/standalone/jq -n '[1,[2]] | [..] | length'`. It counts the root, both numbers and the nested array. A top-level array can be counted element by element. A single large element or object can still need a large buffer.
+
+The standalone build skips the compatibility checks for user startup files and uses its own diagnostics. Some valid filters, including user definitions such as `def inc: .+1; 1|inc`, can fail to compile. Check filters, errors and exit codes before substituting it for jq.

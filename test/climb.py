@@ -4,13 +4,16 @@ BIN holds ours (`sed` or `jq` or both; rows of a missing one are left out), if w
 (`uused`, `jq18`, `jaq`, `sd`, `jsift` and so on, see TOOLS), and `peak` (see peak.c). A rival with its
 own language does the same work in its own words, see OWN; it sits a row out where it has none. The originals come from /usr/bin. Inputs are made in DATA once.
 Prints the median time and peak memory of each, and how ours compares with the best opponent
-whose answer equals the original's. An answer that differs from the original's is marked `!`."""
-import sys, os, re, json, time, random, signal, hashlib, statistics, datetime, platform, argparse, threading
+whose answer equals the original's byte for byte. A different answer is marked `!`.
+JSON includes raw millisecond samples, exit codes and output hashes. Only successful
+reference calls are ranked. Peak RSS is measured outside the timed runs."""
+import sys, os, fcntl, tempfile, subprocess, re, json, time, random, signal, hashlib, statistics, datetime, platform, argparse, threading
 P = argparse.ArgumentParser(); P.add_argument("bin"); P.add_argument("data"); P.add_argument("out"); P.add_argument("--set", default="main"); P.add_argument("--tier", default="tiny,mid,large")
 P.add_argument("--only", default=""); P.add_argument("--secs", type=float, default=0); P.add_argument("--tools", default=""); P.add_argument("--commit", default="?"); A = P.parse_args()
+A.bin = os.path.abspath(A.bin); A.out = os.path.abspath(A.out)
 SECOND = A.set == "second"; D = os.path.join(A.data, A.set); os.makedirs(D, exist_ok=True); os.chdir(D)
 SIZE = {"k": 40_000, "m": 1_000_000, "l": 100_000_000, "h": 1_000_000_000} if not SECOND else {"k": 23_000, "m": 2_600_000, "l": 61_000_000, "h": 640_000_000}
-TOOLS = {"sed": ["sed", "sed-base", "/usr/bin/sed", "bsed", "uused", "busybox", "toybox", "bsdsed", "/usr/bin/perl", "sd", "rg"], "jq": ["jq", "jq-base", "/usr/bin/jq", "bjq", "jq18", "jaq", "gojq", "xq", "yq", "jj", "jql", "dasel", "rq", "jsift"]}
+TOOLS = {"sed": ["sed", "sed-base", "sed-compat", "/usr/bin/sed", "bsed", "uused", "busybox", "toybox", "bsdsed", "/usr/bin/perl", "sd", "rg", "/usr/bin/mawk", "/usr/bin/gawk", "/usr/bin/grep"], "jq": ["jq", "jq-base", "jq-compat", "/usr/bin/jq", "bjq", "jq18", "jaq", "gojq", "xq", "yq", "mlr", "jj", "jql", "dasel", "rq", "jsift"]}
 WORDS = ("return value const error string buffer index count config request response handler import export default function while path name user".split() if not SECOND
          else "der die und line total sum table column row Größe naïve width height parse token stream open close flush drain queue".split())
 
@@ -50,6 +53,9 @@ def tiny(): return once("one.txt", lambda f: f.write(b"one line\n"))
 def many(): return [once(f"many{i}.txt", lambda f: f.write(b"some text here\n" * 140)) for i in range(20)]
 
 # tier, name, tool, arguments, file maker, how the input arrives: "file" as the last argument, "pipe", or "none"
+# The second vocabulary lacks config and user. Keep the no-match pipe row,
+# and also exercise matches in both sets, including multibyte text in the gap.
+GAP = "open.*close" if SECOND else "request.*response"
 RANGE = "100,200p" if not SECOND else "37,90p"
 def big_range(s): return {"m": "20000,20040p", "l": "1900000,1900040p", "h": "18000000,18000040p"}[s] if not SECOND else {"m": "9000,9100p", "l": "700000,700400p", "h": "7000000,7000001p"}[s]
 R = [("tiny", "start", "sed", ["-n", "1p"], tiny, "file"), ("tiny", "-n N,Mp file", "sed", ["-n", RANGE], lambda: text("k"), "file"), ("tiny", "-n N,Mp pipe", "sed", ["-n", RANGE], lambda: text("k"), "pipe"),
@@ -64,6 +70,12 @@ for s, t in (("m", "mid"), ("l", "large"), ("h", "huge")):
         R += [(t, f"{s} -E s/(..)/", "sed", ["-E", r"s/fn ([a-z]+)_([0-9]+)/\2 \1/"], lambda s=s: text(s), "file"), (t, f"{s} /re/d", "sed", ["/foo$/d"], lambda s=s: text(s), "file"), (t, f"{s} -n /a/,/b/p", "sed", ["-n", "/^fn error/,/^}/p"], lambda s=s: text(s), "file"), (t, f"{s} -n /re/p pipe", "sed", ["-n", "/config.*user/p"], lambda s=s: text(s), "pipe"), (t, f"{s} s/lit/x/g pipe", "sed", ["s/error/fault/g"], lambda s=s: text(s), "pipe"),
               (t, f"{s} array select", "jq", ["-c", '.[]|select(.kind=="a" and .score>50)|{id,name}'], lambda s=s: arr(s), "file"), (t, f"{s} group_by", "jq", ["-c", "group_by(.kind)|map({k:.[0].kind,n:length})"], lambda s=s: arr(s), "file"), (t, f"{s} lines -c select", "jq", ["-c", "select(.n.x>0)"], lambda s=s: nd(s), "pipe"),
               (t, f"{s} deep -c .", "jq", ["-c", "."], lambda s=s: dp(s), "file"), (t, f"{s} wide keys", "jq", ["keys|length"], lambda s=s: wd(s), "file"), (t, f"{s} wide .", "jq", ["."], lambda s=s: wd(s), "file"), (t, f"{s} [..]|length", "jq", ["[..]|length"], lambda s=s: arr(s), "file")]
+        R += [
+            (t, f"{s} -n gap hits pipe", "sed", ["-n", f"/{GAP}/p"], lambda s=s: text(s), "pipe"),
+            (t, f"{s} -E swap global", "sed", ["-E", r"s/fn ([a-z]+)_([0-9]+)/\2 \1/g"], lambda s=s: text(s), "pipe"),
+            (t, f"{s} lines -c select file", "jq", ["-c", "select(.n.x>0)"], lambda s=s: nd(s), "file"),
+            (t, f"{s} array names", "jq", ["-r", ".[]|.name"], lambda s=s: arr(s), "file"),
+        ]
 # The same work in a rival's own words: arguments, or a function of the set's numbers. "<" first means
 # that it reads the file as standard input. A wrong answer shows as `!`, so these need no trust.
 def _perl(name, tier):
@@ -71,17 +83,50 @@ def _perl(name, tier):
     G = {"start": ["-ne", "if ($. == 1) { print; last }"], "-n N,Mp file": ["-ne", f"print if $. >= {a}; last if $. >= {b}"], "-n N,Mp": ["-ne", f"print if $. >= {a}; last if $. >= {b}"], "-n N,Mp pipe": ["-ne", f"print if $. >= {a} && $. <= {b}"], "s/^ *// pipe": ["-pe", "s/^ *//"],
          "s/re/x/g pipe": ["-pe", "s/[a-z]*_[0-9]*/X/g"], "s/re/x/g": ["-pe", "s/[a-z]*_[0-9]*/X/g"], "-E s/(..)/ pipe": ["-pe", "s/fn ([a-z]+)_([0-9]+)/$2 $1/"], "-E s/(..)/": ["-pe", "s/fn ([a-z]+)_([0-9]+)/$2 $1/"], "-n /a/,/b/p file": ["-ne", "print if /^fn /.../^}/"], "-n /a/,/b/p": ["-ne", "print if /^fn error/.../^}/"],
          "-i s/a/a/": ["-pi", "-e", "s/line/line/"], "-i 20 files": ["-pi", "-e", "s/text/text/"], "s/lit/x/g": ["-pe", "s/error/fault/g"], "s/lit/x/g pipe": ["-pe", "s/error/fault/g"], "one long line": ["-pe", "s/error/fault/g"], "s/;$//": ["-pe", "s/;$//"], "/re/d": ["-ne", "print unless /foo$/"], "-n /re/p pipe": ["-ne", "print if /config.*user/"]}
+    G["-n gap hits pipe"] = ["-ne", f"print if /{GAP}/"]
+    G["-E swap global"] = ["-pe", "s/fn ([a-z]+)_([0-9]+)/$2 $1/g"]
     return G.get(name)
 _RG = ["--no-config", "-N", "--no-filename", "--color", "never"]
 OWN = {"/usr/bin/perl": _perl,
     "sd": {"s/^ *// pipe": ["^ *", ""], "s/re/x/g pipe": ["[a-z]*_[0-9]*", "X"], "s/re/x/g": ["<", "[a-z]*_[0-9]*", "X"], "-E s/(..)/ pipe": ["fn ([a-z]+)_([0-9]+)", "${2} $1"], "-E s/(..)/": ["<", "fn ([a-z]+)_([0-9]+)", "${2} $1"], "-i s/a/a/": ["-F", "line", "line"], "-i 20 files": ["-F", "text", "text"], "s/lit/x/g": ["<", "-F", "error", "fault"], "s/lit/x/g pipe": ["-F", "error", "fault"], "one long line": ["<", "-F", "error", "fault"], "s/;$//": ["<", ";$", ""]},
     "rg": {"s/^ *// pipe": _RG + ["--passthru", "-r", "", "^ *"], "s/re/x/g pipe": _RG + ["--passthru", "-r", "X", "[a-z]*_[0-9]*"], "s/re/x/g": _RG + ["--passthru", "-r", "X", "[a-z]*_[0-9]*"], "-E s/(..)/ pipe": _RG + ["--passthru", "-r", "$2 $1", "fn ([a-z]+)_([0-9]+)"], "-E s/(..)/": _RG + ["--passthru", "-r", "$2 $1", "fn ([a-z]+)_([0-9]+)"], "s/lit/x/g": _RG + ["--passthru", "-r", "fault", "error"], "s/lit/x/g pipe": _RG + ["--passthru", "-r", "fault", "error"], "one long line": _RG + ["--passthru", "-r", "fault", "error"], "s/;$//": _RG + ["--passthru", "-r", "", ";$"], "/re/d": _RG + ["-v", "foo$"], "-n /re/p pipe": _RG + ["config.*user"]},
-    "yq": {"-r .name file": ["-p", "json", ".name"], "select pipe": ["-p", "json", '.list[]|select(.state=="open")|.id'], "object pipe": ["-p", "json", "-o", "json", '.list|map({"id":.id,"t":.title})'], ". pipe": ["-p", "json", "-o", "json", "."], "lines -r .name": ["-p", "json", ".name"], "array length": ["-p", "json", "length"], "array .": ["-p", "json", "-o", "json", "."], "lines -c select": ["-p", "json", "-o", "json", "-I", "0", "select(.n.x > 0)"], "wide keys": ["-p", "json", "keys|length"], "wide .": ["-p", "json", "-o", "json", "."], "deep -c .": ["-p", "json", "-o", "json", "-I", "0", "."]},
+    "yq": {"-r .name file": ["-p", "json", ".name"], "select pipe": ["-p", "json", '.list[]|select(.state=="open")|.id'], "object pipe": ["-p", "json", "-o", "json", '.list|map({"id":.id,"t":.title})'], ". pipe": ["-p", "json", "-o", "json", "."], "lines -r .name": ["-p", "json", "-o", "yaml", "-N", ".name"], "array length": ["-p", "json", "length"], "array .": ["-p", "json", "-o", "json", "."], "lines -c select": ["-p", "json", "-o", "json", "-I", "0", "select(.n.x > 0)"], "wide keys": ["-p", "json", "keys|length"], "wide .": ["-p", "json", "-o", "json", "."], "deep -c .": ["-p", "json", "-o", "json", "-I", "0", "."]},
     "jj": {"-r .name file": ["<", "name"], "lines -r .name": ["<", "-l", "..#.name"], "array length": ["<", "#"], "array .": ["<", "-p", "@this"], ". pipe": ["-p", "@this"], "wide .": ["<", "-p", "@this"], "deep -c .": ["<", "-u", "@this"], "wide keys": ["<", "@keys.#"]},
     "jql": {"-r .name file": ["-r", '"name"'], ". pipe": ["!"], "lines -r .name": ["<", "-s", "-r", '"name"'], "wide .": ["<", "!"], "array .": ["<", "!"]},
     "dasel": {"-r .name file": ["<", "-i", "json", "name"], ". pipe": ["-i", "json"], "array length": ["<", "-i", "json", "len($root)"], "array .": ["<", "-i", "json"]},
     "rq": {"-r .name file": ["$.name"], "array length": ["-r", "count", "$[*]"], "wide keys": ["-r", "count", "$.*"], "[..]|length": ["-r", "count", "$..*"]},
-    "jsift": {"lines -c select": ["n.x", "gt", "0"], "lines -r .name": ["<", "SELECT", "name"]}}
+    "jsift": {"lines -c select": ["n.x", "gt", "0"], "lines -r .name": ["SELECT", "name"]}}
+OWN["sd"]["-E swap global"] = ["fn ([a-z]+)_([0-9]+)", "${2} $1"]
+OWN["rg"]["-E swap global"] = _RG + ["--passthru", "-r", "$2 $1", "fn ([a-z]+)_([0-9]+)"]
+OWN["rg"]["-n gap hits pipe"] = _RG + [GAP]
+OWN["/usr/bin/grep"] = {
+    "/re/d": ["-v", "foo$"], "-n /re/p pipe": ["config.*user"], "-n gap hits pipe": [GAP],
+}
+for awk in ("/usr/bin/mawk", "/usr/bin/gawk"):
+    OWN[awk] = {
+        "s/lit/x/g": ['{gsub(/error/,"fault")}1'], "s/lit/x/g pipe": ['{gsub(/error/,"fault")}1'],
+        "s/re/x/g": ['{gsub(/[a-z]*_[0-9]*/,"X")}1'], "s/;$//": ['{sub(/;$/,"")}1'],
+        "/re/d": ["!/foo$/"], "-n /re/p pipe": ["/config.*user/"], "-n gap hits pipe": [f"/{GAP}/"],
+    }
+YQ_COMPACT = ["-p", "json", "-o", "json", "-I", "0", "-N"]
+OWN["yq"].update({
+    "lines -c select file": YQ_COMPACT + ["select(.n.x > 0)"],
+    "array names": ["-p", "json", "-o", "yaml", "-N", ".[] | .name"],
+    "array select": YQ_COMPACT + ['.[] | select(.kind == "a" and .score > 50) | {"id":.id,"name":.name}'],
+    "group_by": YQ_COMPACT + ['group_by(.kind) | map({"k":.[0].kind,"n":length}) | sort_by(.k)'],
+    "[..]|length": YQ_COMPACT + ["[..] | length"],
+})
+OWN["mlr"] = {
+    "-r .name file": ["--ijson", "--onidx", "cut", "-f", "name"],
+    "array names": ["--ijson", "--onidx", "cut", "-f", "name"],
+    "lines -r .name": ["--ijson", "--onidx", "cut", "-f", "name"],
+    "array length": ["--ijson", "--onidx", "count"],
+    "lines -c select": ["--ijson", "--ojsonl", "filter", '$n["x"] > 0'],
+    "lines -c select file": ["--ijson", "--ojsonl", "filter", '$n["x"] > 0'],
+    "array select": ["--ijson", "--ojsonl", "filter", '$kind == "a" && $score > 50', "then", "cut", "-f", "id,name"],
+}
+OWN["jj"]["array names"] = ["<", "-l", "#.name"]
+OWN["jsift"]["lines -c select file"] = ["n.x", "gt", "0"]
 def words(t, tier, name, args, how):
     """What rival T is called with for a row, and how its input arrives; None when it sits it out."""
     if t == "bsdsed" and args[0] == "-i": return ["-i", ""] + args[1:], how  # its suffix is a word of its own
@@ -95,44 +140,51 @@ ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "HOME": "/tmp"}
 
 LIMIT = 60  # seconds for a rival's first call in a row; one that needs longer is left out of it
 def find(t): return t if t[0] == "/" else os.path.join(A.bin, t)
-def run(path, tool, args, src, how, out=None, peak=False):
+def run(path, tool, args, src, how, out=None, peak=False, err=None):
     """One call, started as a shell does, without Python's ignored SIGPIPE. Answers seconds, peak MB and the exit code."""
     files = [] if how != "file" else src if isinstance(src, list) else [src]; act = []; feeder = None; close = []
-    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644) if out else os.open("/dev/null", os.O_WRONLY); close.append(fd)
+    # Some tools stop at the first match when stdout is /dev/null. Use
+    # a real file for every call and check its length outside the timer.
+    sink = open(out, "wb") if out else tempfile.TemporaryFile(dir="/dev/shm")
+    fd = sink.fileno()
     if how == "pipe":
         r, w = os.pipe(); n = os.path.getsize(src)
-        if n <= 60000: os.write(w, open(src, "rb").read()); os.close(w)
+        if n <= fcntl.fcntl(w, fcntl.F_GETPIPE_SZ): os.write(w, open(src, "rb").read()); os.close(w)
         else: feeder = os.posix_spawn("/usr/bin/cat", ["cat", src], ENV, file_actions=[(os.POSIX_SPAWN_DUP2, w, 1), (os.POSIX_SPAWN_CLOSE, r)], setsigdef=[signal.SIGPIPE]); os.close(w)
         act.append((os.POSIX_SPAWN_DUP2, r, 0)); close.append(r)
     else: act.append((os.POSIX_SPAWN_OPEN, 0, src if how == "in" else "/dev/null", os.O_RDONLY, 0))
-    act += [(os.POSIX_SPAWN_DUP2, fd, 1), (os.POSIX_SPAWN_OPEN, 2, "/dev/null", os.O_WRONLY, 0)]
+    act += [(os.POSIX_SPAWN_DUP2, fd, 1), (os.POSIX_SPAWN_OPEN, 2, err or "/dev/null", os.O_WRONLY, 0)]
     argv = [tool] + args + files
     if peak: pr, pw = os.pipe(); act.append((os.POSIX_SPAWN_DUP2, pw, 3)); argv = ["peak", path] + argv; path = os.path.join(A.bin, "peak"); close.append(pw)
     s = time.perf_counter(); pid = os.posix_spawn(path, argv, ENV, file_actions=act, setpgroup=0, setsigdef=[signal.SIGPIPE]); stop = threading.Timer(LIMIT, os.killpg, (pid, 9)) if out else None
     if stop: stop.start()
     _, st, ru = os.wait4(pid, 0); e = time.perf_counter() - s
     if stop: stop.cancel()
+    length = os.fstat(fd).st_size
+    sink.close()
     for c in close: os.close(c)
     if feeder: os.waitpid(feeder, 0)
-    if peak: kb, st = map(int, os.read(pr, 99).split()); os.close(pr); return e, kb / 1024, st
-    return e, 0, st
+    if peak: kb, st = map(int, os.read(pr, 99).split()); os.close(pr); return e, kb / 1024, st, length
+    return e, 0, st, length
 def digest(path, tool, args, src, how):
     """What a call prints, how it ends, and for edits whether every file was really written anew."""
     edits = any(a.startswith(("-i", "-pi")) for a in args) or (tool == "sd" and how == "file"); files = src if isinstance(src, list) else [src]
     if edits: before = [os.stat(f).st_ino for f in files]
-    st = run(path, tool, args, src, how, out="/dev/shm/climb.out")[2]; h = hashlib.blake2b(str(0 if os.path.basename(path) == "rg" and st in (1, 256) else st).encode())  # ripgrep ends with 1 when nothing matched
-    if edits: h.update(b"written" if all(os.stat(f).st_ino != b for f, b in zip(files, before)) else b"untouched"); [h.update(open(f, "rb").read()) for f in files]
-    # the last end of line doesn't count: some rivals leave it out
-    with open("/dev/shm/climb.out", "rb+") as f:
-        n = f.seek(0, 2); f.seek(max(0, n - 1))
-        if f.read(1) == b"\n": f.truncate(n - 1)
-        f.seek(0)
-        while b := f.read(1 << 22): h.update(b)
-    os.unlink("/dev/shm/climb.out"); return h.hexdigest()[:16]
+    h = hashlib.blake2b()
+    with tempfile.NamedTemporaryFile(dir="/dev/shm") as output, tempfile.NamedTemporaryFile() as errors:
+        status = os.waitstatus_to_exitcode(run(path, tool, args, src, how, out=output.name, err=errors.name)[2])
+        length = os.fstat(output.fileno()).st_size
+        stderr = errors.read(4096)
+        while block := output.read(1 << 22): h.update(block)
+    if edits:
+        h.update(b"written" if all(os.stat(f).st_ino != b for f, b in zip(files, before)) else b"untouched")
+        for f in files:
+            with open(f, "rb") as edited: h.update(edited.read())
+    return status, h.hexdigest()[:16], stderr.decode("utf-8", "backslashreplace"), length
 def disk(t):
     """The program's size, with the libraries that only it brings along."""
     n = os.path.getsize(os.path.realpath(find(t)))
-    for l in os.popen(f"ldd {find(t)} 2>/dev/null").read().split("\n"):
+    for l in subprocess.run(["ldd", find(t)], capture_output=True, text=True).stdout.splitlines():
         q = l.split("=>")[-1].split()
         if q and q[0][0] == "/" and not re.search(r"/(ld-linux|libc|libm|libdl|libpthread|librt|libgcc_s)[.-]", q[0]): n += os.path.getsize(os.path.realpath(q[0]))
     return n
@@ -142,20 +194,37 @@ def save(): json.dump({"commit": A.commit, "machine": f"{os.cpu_count()} x {plat
 for tier, name, tool, args, make, how in R:
     if not os.path.exists(find(tool)) or tier not in A.tier.split(",") or (A.only and not re.search(A.only, f"{tool} {name}")): continue
     src = make() if make else None; key = name if tier == "tiny" else name.split(" ", 1)[1]; W = {t: words(t, tier, key, args, how) for t in TOOLS[tool] if os.path.exists(find(t)) and (not A.tools or t in A.tools.split(","))}; who = [t for t in W if W[t]]
-    a0 = {t: tool if t not in OWN else os.path.basename(t) for t in who}; ref = digest("/usr/bin/" + tool, tool, args, src, how); same = {}; slow = []
+    if not who: continue
+    a0 = {t: tool if t not in OWN else os.path.basename(t) for t in who}; ref = digest("/usr/bin/" + tool, tool, args, src, how); same = {}; slow = []; answers = {}; failures = {}
     for t in who[:]:
-        began = time.time(); same[t] = digest(find(t), a0[t], W[t][0], src, W[t][1]) == ref
-        if time.time() - began >= LIMIT and t[0] != "/": slow.append(t); who.remove(t); del same[t]
-    T = {t: [] for t in who}; M = {t: 0 for t in who}; end = time.time() + (A.secs or secs[tier]) * len(who); n = 0
-    if tier == "tiny":
-        for t in who: M[t] = max(run(find(t), a0[t], W[t][0], src, W[t][1], peak=True)[1] for _ in range(3))
-    while time.time() < end or n < (5 if tier in ("tiny", "mid") else 3 if tier == "large" else 1):
-        for t in who: e, m, _ = run(find(t), a0[t], W[t][0], src, W[t][1], peak=tier != "tiny"); T[t].append(e); M[t] = max(M[t], m)
+        began = time.time()
+        answers[t] = status, digest_out, message, length = digest(find(t), a0[t], W[t][0], src, W[t][1])
+        # rg and grep return 1 for no matches. Preserve its actual status, including signals.
+        same[t] = ref[0] == 0 and ref[1] == digest_out and ref[3] == length and not message and not ref[2] and (status == 0 or (t in ("rg", "/usr/bin/grep") and status == 1))
+        if time.time() - began >= LIMIT: slow.append(t); who.remove(t); same[t] = False
+    # Measure peak RSS separately so the time excludes peak's fork and exec.
+    T = {t: [] for t in who}; M = {t: 0 for t in who}
+    for t in who:
+        for _ in range(3 if tier == "tiny" else 1):
+            _, m, st, length = run(find(t), a0[t], W[t][0], src, W[t][1], peak=True)
+            M[t] = max(M[t], m)
+            if os.waitstatus_to_exitcode(st) != answers[t][0] or length != answers[t][3]:
+                same[t] = False
+                failures.setdefault(t, []).append([os.waitstatus_to_exitcode(st), length])
+    end = time.perf_counter() + (A.secs or secs[tier]) * len(who); n = 0
+    while who and (time.perf_counter() < end or n < (5 if tier in ("tiny", "mid") else 3)):
+        for t in (who if n % 2 == 0 else reversed(who)):
+            e, _, st, length = run(find(t), a0[t], W[t][0], src, W[t][1])
+            T[t].append(e * 1000)
+            if os.waitstatus_to_exitcode(st) != answers[t][0] or length != answers[t][3]:
+                same[t] = False
+                failures.setdefault(t, []).append([os.waitstatus_to_exitcode(st), length])
         n += 1
-    med = {t: statistics.median(v) for t, v in T.items()}; opp = [t for t in who if t not in (tool, tool + "-base") and same[t]]
-    row = {"tier": tier, "tool": tool, "row": name, "runs": n, "ms": {t: med[t] * 1000 for t in who}, "mb": M, "same": same, "slow": slow}
-    if tool in who and opp:
-        b = min(opp, key=lambda t: med[t]); row["best"] = "original" if b == "/usr/bin/" + tool else os.path.basename(b); row["times"] = med[b] / med[tool]; mb = min(M[t] for t in opp); row["memory"] = mb / M[tool]
-    done.append(row); save(); print(f"{tool:3} {name:22}", " ".join(f"{('orig' if t == '/usr/bin/' + tool else os.path.basename(t))}{'' if same[t] else '!'} {show(med[t])}/{M[t]:.1f}M" for t in who), f"| {row['times']:.2f}x of {row['best']}, memory {row['memory']:.2f}x" if "times" in row else "", flush=True)
+    med = {t: statistics.median(v) / 1000 for t, v in T.items()}; opp = [t for t in who if t not in (tool, tool + "-base", tool + "-compat") and same[t]]
+    row = {"tier": tier, "tool": tool, "row": name, "runs": n, "ms": {t: med[t] * 1000 for t in who}, "mb": M, "same": same, "slow": slow,
+           "samples_ms": T, "unexpected_status_or_length": failures, "reference": ref, "answers": answers, "commands": {t: W[t] for t in answers}}
+    if same.get(tool) and opp:
+        b = min(opp, key=lambda t: med[t]); row["best"] = "original" if b == "/usr/bin/" + tool else os.path.basename(b); row["times"] = med[b] / med[tool]; mb = min(M[t] for t in opp); row["memory"] = mb / M[tool] if M[tool] else None
+    done.append(row); save(); print(f"{tool:3} {name:22}", " ".join(f"{('orig' if t == '/usr/bin/' + tool else os.path.basename(t))}{'' if same[t] else '!'} {show(med[t])}/{M[t]:.1f}M" for t in who), f"| {row['times']:.2f}x of {row['best']}, memory {format(row['memory'], '.2f') + 'x' if row['memory'] is not None else 'unknown'}" if "times" in row else "", flush=True)
 t = [r for r in done if "times" in r]
-if t: print("rows", len(t), "time lost", sum(r["times"] < 1 for r in t), "memory lost", sum(r["memory"] < 1 for r in t))
+if t: print("rows", len(t), "time lost", sum(r["times"] < 1 for r in t), "memory lost", sum(r["memory"] is not None and r["memory"] < 1 for r in t))
