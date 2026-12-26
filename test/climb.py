@@ -138,6 +138,12 @@ def words(t, tier, name, args, how):
     return (own[1:], "in") if own[0] == "<" else (own, how)
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "HOME": "/tmp"}
 
+SCRATCH = "/dev/shm"
+try:
+    with tempfile.NamedTemporaryFile(dir=SCRATCH): pass
+except OSError:
+    SCRATCH = None  # Let tempfile choose a writable directory.
+
 LIMIT = 60  # seconds for a rival's first call in a row; one that needs longer is left out of it
 def find(t): return t if t[0] == "/" else os.path.join(A.bin, t)
 def run(path, tool, args, src, how, out=None, peak=False, err=None):
@@ -145,12 +151,19 @@ def run(path, tool, args, src, how, out=None, peak=False, err=None):
     files = [] if how != "file" else src if isinstance(src, list) else [src]; act = []; feeder = None; close = []
     # Some tools stop at the first match when stdout is /dev/null. Use
     # a real file for every call and check its length outside the timer.
-    sink = open(out, "wb") if out else tempfile.TemporaryFile(dir="/dev/shm")
+    sink = open(out, "wb") if out else tempfile.TemporaryFile(dir=SCRATCH)
     fd = sink.fileno()
     if how == "pipe":
         r, w = os.pipe(); n = os.path.getsize(src)
-        if n <= fcntl.fcntl(w, fcntl.F_GETPIPE_SZ): os.write(w, open(src, "rb").read()); os.close(w)
-        else: feeder = os.posix_spawn("/usr/bin/cat", ["cat", src], ENV, file_actions=[(os.POSIX_SPAWN_DUP2, w, 1), (os.POSIX_SPAWN_CLOSE, r)], setsigdef=[signal.SIGPIPE]); os.close(w)
+        try:
+            capacity = fcntl.fcntl(w, fcntl.F_GETPIPE_SZ)
+        except (AttributeError, OSError):
+            capacity = 0  # Never block preloading a pipe of unknown size.
+        if n <= capacity:
+            with open(src, "rb") as source: os.write(w, source.read())
+        else:
+            feeder = os.posix_spawn("/bin/cat", ["cat", src], ENV, file_actions=[(os.POSIX_SPAWN_DUP2, w, 1), (os.POSIX_SPAWN_CLOSE, r)], setsigdef=[signal.SIGPIPE])
+        os.close(w)
         act.append((os.POSIX_SPAWN_DUP2, r, 0)); close.append(r)
     else: act.append((os.POSIX_SPAWN_OPEN, 0, src if how == "in" else "/dev/null", os.O_RDONLY, 0))
     act += [(os.POSIX_SPAWN_DUP2, fd, 1), (os.POSIX_SPAWN_OPEN, 2, err or "/dev/null", os.O_WRONLY, 0)]
@@ -164,14 +177,16 @@ def run(path, tool, args, src, how, out=None, peak=False, err=None):
     sink.close()
     for c in close: os.close(c)
     if feeder: os.waitpid(feeder, 0)
-    if peak: kb, st = map(int, os.read(pr, 99).split()); os.close(pr); return e, kb / 1024, st, length
+    if peak:
+        rss, st = map(int, os.read(pr, 99).split()); os.close(pr)
+        return e, rss / (1024**2 if sys.platform == "darwin" else 1024), st, length
     return e, 0, st, length
 def digest(path, tool, args, src, how):
     """What a call prints, how it ends, and for edits whether every file was really written anew."""
     edits = any(a.startswith(("-i", "-pi")) for a in args) or (tool == "sd" and how == "file"); files = src if isinstance(src, list) else [src]
     if edits: before = [os.stat(f).st_ino for f in files]
     h = hashlib.blake2b()
-    with tempfile.NamedTemporaryFile(dir="/dev/shm") as output, tempfile.NamedTemporaryFile() as errors:
+    with tempfile.NamedTemporaryFile(dir=SCRATCH) as output, tempfile.NamedTemporaryFile() as errors:
         status = os.waitstatus_to_exitcode(run(path, tool, args, src, how, out=output.name, err=errors.name)[2])
         length = os.fstat(output.fileno()).st_size
         stderr = errors.read(4096)
@@ -183,6 +198,7 @@ def digest(path, tool, args, src, how):
     return status, h.hexdigest()[:16], stderr.decode("utf-8", "backslashreplace"), length
 def disk(t):
     """The program's size, with the libraries that only it brings along."""
+    if sys.platform == "darwin": return None  # No ldd.
     n = os.path.getsize(os.path.realpath(find(t)))
     for l in subprocess.run(["ldd", find(t)], capture_output=True, text=True).stdout.splitlines():
         q = l.split("=>")[-1].split()
@@ -224,7 +240,10 @@ for tier, name, tool, args, make, how in R:
     row = {"tier": tier, "tool": tool, "row": name, "runs": n, "ms": {t: med[t] * 1000 for t in who}, "mb": M, "same": same, "slow": slow,
            "samples_ms": T, "unexpected_status_or_length": failures, "reference": ref, "answers": answers, "commands": {t: W[t] for t in answers}}
     if same.get(tool) and opp:
-        b = min(opp, key=lambda t: med[t]); row["best"] = "original" if b == "/usr/bin/" + tool else os.path.basename(b); row["times"] = med[b] / med[tool]; mb = min(M[t] for t in opp); row["memory"] = mb / M[tool] if M[tool] else None
-    done.append(row); save(); print(f"{tool:3} {name:22}", " ".join(f"{('orig' if t == '/usr/bin/' + tool else os.path.basename(t))}{'' if same[t] else '!'} {show(med[t])}/{M[t]:.1f}M" for t in who), f"| {row['times']:.2f}x of {row['best']}, memory {format(row['memory'], '.2f') + 'x' if row['memory'] is not None else 'unknown'}" if "times" in row else "", flush=True)
+        b = min(opp, key=lambda t: med[t]); row["best"] = "original" if b == "/usr/bin/" + tool else os.path.basename(b); row["times"] = med[b] / med[tool]
+        mb = min((M[t] for t in opp if M[t] > 0), default=None)
+        row["memory"] = mb / M[tool] if mb is not None and M[tool] > 0 else None
+    memory = {t: f"{M[t]:.1f}M" if M[t] > 0 else "unknown" for t in who}
+    done.append(row); save(); print(f"{tool:3} {name:22}", " ".join(f"{('orig' if t == '/usr/bin/' + tool else os.path.basename(t))}{'' if same[t] else '!'} {show(med[t])}/{memory[t]}" for t in who), f"| {row['times']:.2f}x of {row['best']}, memory {format(row['memory'], '.2f') + 'x' if row['memory'] is not None else 'unknown'}" if "times" in row else "", flush=True)
 t = [r for r in done if "times" in r]
 if t: print("rows", len(t), "time lost", sum(r["times"] < 1 for r in t), "memory lost", sum(r["memory"] is not None and r["memory"] < 1 for r in t))

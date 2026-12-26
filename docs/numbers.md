@@ -91,7 +91,9 @@ The current runner adds raw names from an array and file input for the JSON line
 
 The tables above predate these additions. New runs check the final newline too. Each JSON row retains individual times in milliseconds, peak RSS in MiB from a separate run, the arguments and input mode, exit codes and output hashes. A `!` marks a mismatch and excludes that result from the ranking.
 
-Use `jq` for the build under test. Add `jq-base` for an earlier build and `jq-compat` for the compatibility build. Both are excluded from the rival ranking. The runner checks stderr and writes stdout to temporary files in `/dev/shm` even during timing. Allow enough space for the largest output. It checks status and output length again on each run.
+Use `jq` for the build under test. Add `jq-base` for an earlier build and `jq-compat` for the compatibility build. Both are excluded from the rival ranking. The runner checks stderr and writes stdout to temporary files even during timing. It prefers `/dev/shm` and falls back to the system temporary directory. Allow enough space for the largest output. It checks status and output length again on each run.
+
+Zero peak RSS means the measurement is unavailable. The JSON retains the raw zero. The memory ratio uses the lowest positive peak among matching rivals and is null if either side lacks a positive measurement.
 
 Put the programs in a folder and run
 

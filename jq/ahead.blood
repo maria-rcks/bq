@@ -147,18 +147,23 @@ priv fn one_a_line(fd: std.os.Fd, at: u64) -> bool needs { std.sys.Fs } {
 priv fn go_ahead(fd: std.os.Fd, size: u64, at: u64, mut c: Cursor, mut ctx: Ctx) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
     if at + 2u64 * PART > size || !one_a_line(fd, at) { return at }
     let lanes: Vec<Lane> = []
-    let want: u64 = std.num.min(LANES, (size - at) / PART)
+    // A selected record can occupy both buffers at once. Limit the
+    // working set across lanes while keeping the same minimum file size.
+    let part: u64 = if ctx.direct is .Fields { plan } && plan.emit is .WholeObject && plan.pred_root is .Some {
+        PART / 2u64
+    } else { PART }
+    let want: u64 = std.num.min(LANES, (size - at) / part)
     for _ in 0..want {
-        lanes.push(Lane { from: 0u64, to: 0u64, inp: std.bytes.Bytes.with_capacity(PART + PAST + 4096u64), out: std.bytes.Bytes.with_capacity(PART / 2u64), slots: make_slots(ctx.slots.len()), dup: make_dup_scratch(), start: 0u64, end: 0u64, line: 0u64, col: 1u64, whole: false, any: false, produced: false, truthy: false })
+        lanes.push(Lane { from: 0u64, to: 0u64, inp: std.bytes.Bytes.with_capacity(part + PAST + 4096u64), out: std.bytes.Bytes.with_capacity(part / 2u64), slots: make_slots(ctx.slots.len()), dup: make_dup_scratch(), start: 0u64, end: 0u64, line: 0u64, col: 1u64, whole: false, any: false, produced: false, truthy: false })
     }
     let done: u64 = at
     let next: u64 = at
     loop {
         for i in 0..lanes.len() {
             lanes[i].from = next
-            next = std.num.min(next + PART, size)
+            next = std.num.min(next + part, size)
             // no crumbs at the end
-            if size - next < PART / 2u64 { next = size }
+            if size - next < part / 2u64 { next = size }
             lanes[i].to = next
         }
         let direct: DirectPlan = ctx.direct
