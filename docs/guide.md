@@ -23,6 +23,8 @@ With `--slurpfile`, bq also handles `$x[]` and literal integer indexes from −5
 
 An index or iteration can be followed by up to two literal fields, as in `$x[0].user.id` or `$x[].user.id`. A missing row, a null row or a missing field gives `null`. Each `?` applies only to its own step. For example, `$x[].user?.id` skips a numeric row but still reports a type error if `user` is a number. Use `$x[].user?.id?` to skip both. With `-e`, no output gives exit status 4 and a final result of `false` or `null` gives status 1.
 
+If the first field holds an array, you can follow it with one literal integer index in the same range. `$x[].files[0]` selects the first file from each row and `$x[0].files[-1]` the last file from the first row. A missing field or an empty array gives `null`. Use `$x[].files[0]?` to skip values of `files` that are neither arrays nor null.
+
 To read a simple field from each row, use `$x[].id` or `$x[]?.id`. Null rows and missing fields produce `null`. On a string, number, boolean or array, bq keeps the earlier results, reports a type error and exits 5. A JSON parse error, even in the last row, prevents bq from printing any results.
 
 Use `$x[].id?` or `$x[]?.id?` to skip rows that would cause a type error. With `-e`, the last value printed determines the exit status, even if later rows are skipped.

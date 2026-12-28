@@ -311,13 +311,14 @@ priv fn pipe_filter(ast: Ast, pipe: PipeArg) -> bool {
         if is_length_call(ast, right) { return true }
         return !pipe.raw && (ast.nodes[right.raw] is .Iterate || pipe_index(ast, right))
     }
-    // A path like $x[].user.id ends in two left-associated field steps.
-    // Strip at most two literal fields, then check the original row selector.
-    if pipe.raw || !(ast.nodes[right.raw] is .Field) { return false }
+    if pipe.raw { return false }
+    // After selecting a row, require a literal field. Only that field can
+    // be followed by a second field or a bounded index, as in $x[].files[0].
     let rows = left
     if ast.nodes[left.raw] is .Pipe { left: base, right: field } && ast.nodes[field.raw] is .Field {
+        if !(ast.nodes[right.raw] is .Field) && !pipe_index(ast, right) { return false }
         rows = base
-    }
+    } else if !(ast.nodes[right.raw] is .Field) { return false }
     let .Pipe { left: binding, right: step } = ast.nodes[rows.raw] else { return false }
     if !(ast.nodes[binding.raw] is .Var { index: 1u64 }) { return false }
     ast.nodes[step.raw] is .Iterate || pipe_index(ast, step)
