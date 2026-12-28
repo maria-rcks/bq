@@ -542,6 +542,7 @@ priv fn fast_length_at(
         let count: u64 = 0u64
         if data[i] != '}' {
             dup_reset(mut dup)
+            let parts: Vec<Vec<u64>> = []
             loop {
                 if data[i] != '"' { return StepOutcome.Fallback }
                 let ks: u64 = i + 1u64
@@ -549,14 +550,26 @@ priv fn fast_length_at(
                     .Some(e) => e,
                     .None => return StepOutcome.Fallback,
                 }
-                dup.hashes.push(hash_key_bytes(data, ks, ke - 1u64))
+                let hash = hash_key_bytes(data, ks, ke - 1u64)
+                // all_differ needs a second copy of the hashes. Once the first
+                // buffer reaches 1 MiB, partition by the high four bits so
+                // only one part needs a copy at a time. Equal hashes stay together.
+                if count == 131_072u64 {
+                    for _ in 0..16 { parts.push(Vec.with_capacity(count >> 4u64)) }
+                    for h in dup.hashes.view_of() { parts[h >> 60u64].push(h) }
+                    dup.hashes.truncate(0u64)
+                }
+                if parts.len() == 0u64 { dup.hashes.push(hash) }
+                else { parts[hash >> 60u64].push(hash) }
                 i = skip_json_space(data, ke)
                 if i >= n || data[i] != ':' { return StepOutcome.Fallback }
                 i = skip_json_space(data, i + 1u64)
-                i = match skip_val_iter(data, i, 1u64) {
-                    .Some(e) => e,
-                    .None => return StepOutcome.Fallback,
-                }
+                if i >= n { return StepOutcome.Fallback }
+                let c = data[i]
+                let clean = false
+                let end = if c == '{' || c == '[' || c == '"' { skip_val_iter(data, i, 1u64) }
+                    else { skip_scalar_fast(data, i, CleanTrack.Ignore, false, mut clean) }
+                i = end ?? return StepOutcome.Fallback
                 count += 1u64
                 i = skip_json_space(data, i)
                 if i >= n { return StepOutcome.Fallback }
@@ -565,8 +578,14 @@ priv fn fast_length_at(
                 i = skip_json_space(data, i + 1u64)
                 if i >= n { return StepOutcome.Fallback }
             }
+            if parts.len() == 0u64 {
+                if !all_differ(dup.hashes.view_of(), mut dup.table) { return StepOutcome.Fallback }
+            } else {
+                for part in parts {
+                    if !all_differ(part.view_of(), mut dup.table) { return StepOutcome.Fallback }
+                }
+            }
         }
-        if count > 0u64 && !all_differ(dup.hashes.view_of(), mut dup.table) { return StepOutcome.Fallback }
         out.push_u64(count)
         if !join { out.push_byte(10u8) }
         return StepOutcome.Emitted { end: i + 1u64, truthy: true }

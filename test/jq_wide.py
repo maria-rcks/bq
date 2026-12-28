@@ -1,6 +1,6 @@
 """Objects with many keys, some of them twice, also inside each other, through every filter that has to
 know whether a key comes twice. jq_wide.py OLD NEW SECONDS WORKERS [SEED]"""
-import random, subprocess, json, sys, time, multiprocessing as mp
+import os, random, subprocess, json, sys, tempfile, time, multiprocessing as mp
 OLD, NEW = sys.argv[1:3]; SECS, WORKERS = float(sys.argv[3]), int(sys.argv[4]); SEED = int(sys.argv[5]) if len(sys.argv) > 5 else int(time.time())
 F = [["length"], ["keys|length"], ["keys_unsorted|length"], ["."], ["-c", "."], ["-cS", "."], ["-c", "keys"], ["keys_unsorted"], ["-c", "keys_unsorted"], ["-c", "select(.k1!=null)"], ["-c", "select(.k1==null)"], [".k1"], ["-c", ".k1=5"], ["-c", "del(.k2)"], ["-c", ".[]?"], ["-c", "to_entries|length"], ["-c", "[.[]?|objects]|length"], ["-c", "{k1,k3}"], ["-c", "with_entries(.)"], ["-s", "length"], ["-sc", "map(.k1)"], ["[..]|length"]]
 def obj(r, depth=0):
@@ -21,4 +21,25 @@ def child(w, q):
     q.put((n, bad))
 if __name__ == "__main__":
     q = mp.Queue(); ps = [mp.Process(target=child, args=(w, q)) for w in range(WORKERS)]; [p.start() for p in ps]; res = [q.get() for _ in ps]; [p.join() for p in ps]; bad = [b for x in res for b in x[1]]
-    print("seed", SEED, "wide cases", sum(x[0] for x in res), "different", len(bad)); [print("  ", *b) for b in bad[:8]]; sys.exit(bool(bad))
+    # The next key after 131,072 splits the hash buffer. Check duplicates on
+    # either side of that split and validate the values even after a match.
+    prefix = b"{" + b",".join(b'"k%d":0' % i for i in range(131072))
+    checks = 0
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "object.json")
+        env = os.environ | {"HOME": d, "BLOOD_JQ_ORIGINAL": os.path.join(d, "missing")}
+        for tail in (b'}', b',"end":1}', b',"k0":1}', b',"end":1,"end":2}', br',"\u006b1":1}',
+                     b',"a":-0.5e2,"b":true,"c":null,"d":"ok"}', b',"bad":1e+}', b',"bad":',
+                     b',"end":1,"bad":[0,]}', b',"k0":1,"bad":{"x":', b',"end":1}\n{"k":1,"k":2}'):
+            data = prefix + tail
+            with open(path, "wb") as out:
+                out.write(data)
+            for f in ("keys|length", "keys_unsorted|length", "length"):
+                for pipe in (False, True):
+                    args = ["jq", f] + ([] if pipe else [path])
+                    a, b = (subprocess.run(args, executable=e, env=env, capture_output=True,
+                                           input=data if pipe else b"") for e in (OLD, NEW))
+                    checks += 1
+                    if (a.returncode, a.stdout, a.stderr) != (b.returncode, b.stdout, b.stderr):
+                        bad.append((f, pipe, tail, a.returncode, b.returncode, a.stdout, b.stdout, a.stderr, b.stderr))
+    print("seed", SEED, "wide cases", sum(x[0] for x in res) + checks, "different", len(bad)); [print("  ", *b) for b in bad[:8]]; sys.exit(bool(bad))
