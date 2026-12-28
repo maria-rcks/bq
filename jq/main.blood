@@ -312,13 +312,19 @@ priv fn pipe_filter(ast: Ast, pipe: PipeArg) -> bool {
         return !pipe.raw && (ast.nodes[right.raw] is .Iterate || pipe_index(ast, right))
     }
     if pipe.raw { return false }
-    // With or without a final length, allow up to two literal lookups
-    // after the row selector. The selector itself starts at the binding.
-    let rows = if is_length_call(ast, right) { left } else { ast.root }
-    for _ in 0..2u64 {
+    // Only a path of literal fields can have three lookups. An index
+    // after the row selector or a final length keeps the limit at two.
+    let length = is_length_call(ast, right)
+    let rows = if length { left } else { ast.root }
+    let fields_only = !length
+    for depth in 0..3u64 {
         let .Pipe { left: base, right: lookup } = ast.nodes[rows.raw] else { return false }
         if !(ast.nodes[base.raw] is .Pipe) { break }
-        if !(ast.nodes[lookup.raw] is .Field) && !pipe_index(ast, lookup) { return false }
+        if !(ast.nodes[lookup.raw] is .Field) {
+            if !pipe_index(ast, lookup) { return false }
+            fields_only = false
+        }
+        if depth == 2u64 && !fields_only { return false }
         rows = base
     }
     let .Pipe { left: binding, right: step } = ast.nodes[rows.raw] else { return false }

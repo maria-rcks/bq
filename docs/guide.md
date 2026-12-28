@@ -31,7 +31,7 @@ To measure a field on an array item, use `$x[][0].id | length` or `$x[0][-1].id 
 
 For an array in a field, use `$x[].files[0] | length` or `$x[0].files[-1] | length`. In `$x[].files?[0]? | length`, the first `?` skips rows where the field lookup fails and the second skips values that cannot be indexed by number. A missing field or an empty array still gives `0`.
 
-An index or iteration can be followed by up to two literal fields, as in `$x[0].user.id` or `$x[].user.id`. A missing row, a null row or a missing field gives `null`. Each `?` applies only to its own step. For example, `$x[].user?.id` skips a numeric row but still reports a type error if `user` is a number. Use `$x[].user?.id?` to skip both. With `-e`, no output gives exit status 4 and a final result of `false` or `null` gives status 1.
+An index or iteration can be followed by up to three literal fields, as in `$x[0].user.id` or `$x[].pull_request.head.sha`. A missing row, a null row or a missing field gives `null`. Each `?` applies only to its own step. For example, `$x[].user?.id` skips a numeric row but still reports a type error if `user` is a number. Use `$x[].user?.id?` to skip both. With `-e`, no output gives exit status 4 and a final result of `false` or `null` gives status 1.
 
 If a row or one of its fields holds an array, you can follow it with one literal integer index in the same range. For array rows, `$x[][0]` selects the first item from each row and `$x[0][-1]` the last item from the first row. For arrays inside objects, use `$x[].files[0]` or `$x[0].files[-1]`. An empty array or a null row gives `null`. Use `$x[][0]?` to skip rows that are neither arrays nor null.
 
@@ -45,7 +45,7 @@ To read a simple field from each row, use `$x[].id` or `$x[]?.id`. Null rows and
 
 Use `$x[].id?` or `$x[]?.id?` to skip rows that would cause a type error. With `-e`, the last value printed determines the exit status, even if later rows are skipped.
 
-For keys with punctuation or spaces, use a quoted lookup such as `$x[0]["a-b"]` or `$x[-1]["first name"]?`. Both `$x[]["a-b"]` and `$x[]?["a-b"]` stop at the first type error and keep earlier results. Use `$x[]["a-b"]?` to skip those errors. With a pipe, bq leaves keys containing backslash escapes, computed keys and paths with more than two fields to jq.
+For keys with punctuation or spaces, use a quoted lookup such as `$x[0]["a-b"]` or `$x[-1]["first name"]?`. Both `$x[]["a-b"]` and `$x[]?["a-b"]` stop at the first type error and keep earlier results. Use `$x[]["a-b"]?` to skip those errors. With a pipe, bq leaves keys containing backslash escapes, computed keys and paths with more than three fields to jq. Paths with an array index after the row selector or a final `length` allow at most two lookups after the selector.
 
 End JSON values with a newline when piping them to `--slurpfile`. jq 1.7.1 can omit a final number, boolean or null that ends exactly at a 4,096-byte block boundary. bq follows that behavior for pipes.
 
