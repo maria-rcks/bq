@@ -174,6 +174,14 @@ call() {
         nested_length_inner) printf '{"user":{"id":1}} 42 {"user":true} {}\n' | native --slurpfile x /dev/stdin '$x[].user?.id | length' ;;
         nested_length_bool) printf '{} {"user":{"id":false}} {}\n' | native -e --slurpfile x /dev/stdin '$x[].user?.id? | length' ;;
         nested_length_tail) printf '%4096s{' '{"user":{"id":1}} 42 ' | native -e --slurpfile x /dev/stdin '$x[].user.id | length' ;;
+        array_lengths) printf '{"user":["é😀"]} null {} {"user":null} {"user":[]} {"user":[null]}\n' | native -e --slurpfile x /dev/stdin '$x[].user[0] | length' ;;
+        array_length_last) native -e --slurpfile x <(printf '{"a-b":[false,[1,2]]}\n'; sleep .02; printf '42\n') '$x[0]["a-b"][-1] | length' ;;
+        array_length_skip) native -e --slurpfile x <(printf '42 {"user":[-2.5]} {"user":true}\n') '$x[]?.user?[-1]? | length' ;;
+        array_length_empty) native -e --slurpfile x <(printf '{"user":{}}\n') '$x[-1]?.user[0]? | length' ;;
+        array_length_row) printf '{"user":[1]} 42 {}\n' | native -e --slurpfile x /dev/stdin '$x[].user[0]? | length' ;;
+        array_length_index) printf '{"user":[1]} 42 {"user":true} {}\n' | native --slurpfile x /dev/stdin '$x[].user?[0] | length' ;;
+        array_length_bool) printf '{} {"user":[false]} {}\n' | native -e --slurpfile x /dev/stdin '$x[].user?[0]? | length' ;;
+        array_length_tail) printf '%4096s{' '{"user":[1]} 42 ' | native -e --slurpfile x /dev/stdin '$x[].user[0] | length' ;;
         raw) native --rawfile x <(printf 'a\0b\n') '$x' ;;
         length) printf '%131072s' a | native --rawfile x /dev/stdin '$x | length' ;;
         split) native --slurpfile x <(printf '%4094s' ' '; printf '"abc"\ntrue') '$x | length' ;;
@@ -213,6 +221,7 @@ for name in slurp first last second penultimate missing before_start upper lower
             field_lengths field_length_first field_length_key field_length_skip field_length_empty field_length_row field_length_bool field_length_tail \
             item_lengths item_length_last item_length_missing item_length_skip item_length_empty item_length_row item_length_bool item_length_tail \
             nested_lengths nested_length_key nested_length_skip nested_length_empty nested_length_row nested_length_inner nested_length_bool nested_length_tail \
+            array_lengths array_length_last array_length_skip array_length_empty array_length_row array_length_index array_length_bool array_length_tail \
             raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
     bin=$old want=0
     call "$name" > "$d/want" 2> "$d/error" || want=$?
@@ -231,12 +240,12 @@ for name in slurp first last second penultimate missing before_start upper lower
         rows_first|rows_upper|rows_lower) [ "$want" = 1 ] ;;
         item_each|item_upper|item_lower) [ "$want" = 1 ] ;;
         cells_each|cells_bounds) [ "$want" = 1 ] ;;
-        length_tail|length_late|field_length_tail|item_length_tail|nested_length_tail) [ "$want" = 2 ] ;;
+        length_tail|length_late|field_length_tail|item_length_tail|nested_length_tail|array_length_tail) [ "$want" = 2 ] ;;
         quoted_tail|strict_tail|quoted_bad|nested_tail|files_tail|rows_tail|item_tail|cells_tail) [ "$want" = 2 ] ;;
         bad|broken|tail|bad_tail|earlier|later|optional_tail|field_tail|opt_tail|index_tail|each_tail|key_tail) [ "$want" = 2 ] ;;
         none|optional_none|opt_scalar|opt_array|index_skip|each_skip|each_empty|key_skip) [ "$want" = 4 ] ;;
         strict_empty|nested_empty|files_empty|rows_empty|item_empty|cells_empty) [ "$want" = 4 ] ;;
-        length_empty|field_length_empty|item_length_empty|nested_length_empty) [ "$want" = 4 ] ;;
+        length_empty|field_length_empty|item_length_empty|nested_length_empty|array_length_empty) [ "$want" = 4 ] ;;
         field_number|field_array|index_error|strict_number|strict_array) [ "$want" = 5 ] ;;
         quoted_number|quoted_array|quoted_short|quoted_long) [ "$want" = 5 ] ;;
         quoted_scalar|quoted_list|quoted_29|quoted_30) [ "$want" = 5 ] ;;
@@ -246,6 +255,7 @@ for name in slurp first last second penultimate missing before_start upper lower
         length_bool|length_error|field_length_row|field_length_bool) [ "$want" = 5 ] ;;
         item_length_row|item_length_bool) [ "$want" = 5 ] ;;
         nested_length_row|nested_length_inner|nested_length_bool) [ "$want" = 5 ] ;;
+        array_length_row|array_length_index|array_length_bool) [ "$want" = 5 ] ;;
         *) [ "$want" = 0 ] ;;
     esac
     if [ "$got" != "$want" ] || ! cmp "$d/want" "$d/out" || ! cmp "$d/error" "$d/err"; then
@@ -320,7 +330,7 @@ unread --rawfile '$x[0].id'
 unread --rawfile '$x[].id'
 unread --slurpfile '$x[].user.id.name'
 unread --rawfile '$x[].id | length'
-unread --slurpfile '$x[].id[0] | length'
+unread --rawfile '$x[].id[0] | length'
 unread --slurpfile '$x[][0].id | length'
 unread --slurpfile '$x[536870912].id | length'
 unread --slurpfile '$x[1-1].id | length'
@@ -335,7 +345,15 @@ unread --rawfile '$x[].user?.id | length'
 unread --slurpfile '$x[].user.id.name | length'
 unread --slurpfile '$x[].user.id | length?'
 unread --slurpfile '$x[].user.id | type'
-unread --slurpfile '$x[].user[0] | length'
+unread --slurpfile '$x[].user[0].id | length'
+unread --slurpfile '$x[].user[0] | length?'
+unread --slurpfile '$x[].user[1-1] | length'
+unread --slurpfile '$x[].user[$x[0]] | length'
+unread --slurpfile '$x[].user[1.5] | length'
+unread --slurpfile '$x[].user[536870912] | length'
+unread --slurpfile '$x[0].user[-536870912]? | length'
+unread --slurpfile '$x[].user[] | length'
+unread --slurpfile '$x[].user[1:2] | length'
 unread --slurpfile '$x[0][-1]?.id? | length'
 unread --slurpfile '$x[1-1].user.id | length'
 unread --slurpfile '$x[536870912].user.id | length'
