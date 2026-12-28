@@ -18,6 +18,8 @@ priv enum Layout {
     Spaces { width: u64 },
 }
 
+priv struct PipeArg { priv path: std.path.OsPath, priv raw: bool }
+
 /// What the command line asked for before any input is read.
 priv struct Cli {
     priv compact: bool = false,
@@ -43,6 +45,7 @@ priv struct Cli {
     priv filter: str = "",
     priv filter_path: std.path.OsPath = std.path.OsPath.new(),
     priv vars: Vec<Var>,
+    priv pipe_arg: Option<PipeArg> = .None,
     priv files: Vec<Input>,
     priv args: Vec<Value>,
     priv libraries: Vec<std.path.OsPath> = [],
@@ -217,12 +220,18 @@ priv fn json_file_values(data: [u8], depth_cap: u64) -> Value fails { Fault } {
     list_of(move items)
 }
 
-priv fn argument_file(opt: str, name: str, path: std.path.OsPath, cap: u64) -> Value needs { std.sys.Fs } fails { Fault } {
+priv fn argument_file(opt: str, name: str, path: std.path.OsPath, cap: u64, mut pipe: Option<PipeArg>) -> Value needs { std.sys.Fs } fails { Fault } {
     let shown = path.display_safe()
-    // Parsing a later argument or compiling the filter can still send the call to jq.
-    // Follow links such as /dev/fd/63 and leave pipes unopened for jq's only read.
+    // jq must see any error in the pipe before one in a later file.
+    if pipe is .Some(_) { fail io(shown, "another file after a pipe") }
     let raw = try {
-        if !(std.sys.Fs.stat_follow_os(path)?.kind is .File) { fail io(shown, "not a regular file") }
+        let info = std.sys.Fs.stat_follow_os(path)?
+        // Follow /dev/fd links, but leave the pipe unopened until the filter has compiled.
+        if (info.mode & 0o170000u16) == 0o010000u16 && std.bytes.eq(path.view_of(), shown) {
+            pipe = .Some(PipeArg { path: path.clone(), raw: opt == "--rawfile" })
+            return .Null
+        }
+        if !(info.kind is .File) { fail io(shown, "not a regular file") }
         std.sys.Fs.read_os(path)?
     } catch {
         std.sys.IoError { kind, .. } => fail io("", "Bad JSON in ${opt} ${name} ${shown}: Could not open ${shown}: ${original.words_for(kind)}"),
@@ -230,6 +239,73 @@ priv fn argument_file(opt: str, name: str, path: std.path.OsPath, cap: u64) -> V
     }
     if opt == "--rawfile" { return .Str(jq_text(raw.view_of())) }
     try { json_file_values(strip_utf8_bom(raw.view_of()), cap)? } catch {
+        Fault { msg, .. } => fail io("", "Bad JSON in ${opt} ${name} ${shown}: ${msg}"),
+    }
+}
+
+/// jq fills a 4096-byte block and finishes its last UTF-8 character. Only a
+/// short read at EOF marks the block final. A short write needn't be the last.
+priv fn argument_block(fd: std.os.Fd, mut block: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    block.clear()
+    let end = 4096u64
+    loop {
+        while block.len() < end {
+            let left = end - block.len()
+            if std.sys.Fs.read_some_max(fd, mut block, left)? == 0u64 { return true }
+        }
+        if end > 4096u64 { return false }
+        let start = end - 1u64
+        while start > end - 4u64 && loose_cont(block.byte(start)) { start -= 1u64 }
+        let next = start + loose_width(block.byte(start))
+        if next <= end { return false }
+        end = next
+    }
+}
+
+/// Parse before asking for more. A bad first block must not drain the next
+/// one or wait for the writer to close.
+priv fn pipe_contents(fd: std.os.Fd, raw: bool) -> Value needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let r = json_reader(.Values, false, MAX_DOCUMENT_DEPTH)
+    let items = std.buf.new<Value>()
+    let block = std.bytes.Bytes.with_capacity(4100u64)
+    let text: str = ""
+    let bom = 0u64
+    loop {
+        let eof = argument_block(fd, mut block)?
+        // jq 1.7.1 never feeds an empty final block to the parser.
+        if block.len() == 0u64 { break }
+        if raw {
+            std.text.push(mut text, jq_text(block.view_of()))
+        } else {
+            let at = 0u64
+            let _ = bom_step(block.view_of(), mut at, mut bom, eof)?
+            while read_json(mut r, block.view_of(), mut at, eof)? is .Some(v) { items.push(move v) }
+        }
+        if eof { break }
+    }
+    if raw { .Str(move text) } else { list_of(move items) }
+}
+
+/// The sole binding follows the built-in $ARGS. Neither $x nor $x | length
+/// consults $ARGS or needs the binding's value to decide coverage.
+priv fn pipe_filter(ast: Ast) -> bool {
+    let root = ast.nodes[ast.root.raw]
+    if root is .Var { index: 1u64 } { return true }
+    if root is .Pipe { left, right } {
+        return ast.nodes[left.raw] is .Var { index: 1u64 } && ast.nodes[right.raw] is .Call { op: .Length, arg: .None }
+    }
+    false
+}
+
+priv fn read_pipe_arg(pipe: PipeArg, name: str) -> Value needs { std.sys.Fs } fails { Fault } {
+    let opt = if pipe.raw { "--rawfile" } else { "--slurpfile" }
+    let shown = pipe.path.display_safe()
+    let fd = try { std.sys.Fs.open_os(pipe.path, .Read)? } catch {
+        std.sys.IoError { kind, .. } => fail io("", "Bad JSON in ${opt} ${name} ${shown}: Could not open ${shown}: ${original.words_for(kind)}"),
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    try { pipe_contents(fd, pipe.raw)? } catch {
+        std.sys.IoError { .. } => fail io("", "Bad JSON in ${opt} ${name} ${shown}: Error reading from ${shown}"),
         Fault { msg, .. } => fail io("", "Bad JSON in ${opt} ${name} ${shown}: ${msg}"),
     }
 }
@@ -293,6 +369,7 @@ priv fn parse_raw_args_from_depth_target(raw: [std.bytes.Bytes], depth_cap: u64,
     let layout: Layout = Layout.Spaces { width: INDENT }
     let layout_given: bool = false
     let vars: Vec<Var> = Vec.new()
+    let pipe_arg: Option<PipeArg> = .None
     let files: Vec<Input> = Vec.new()
     let arg_values: Vec<Value> = Vec.new()
     let kind = PosKind.File
@@ -334,14 +411,14 @@ priv fn parse_raw_args_from_depth_target(raw: [std.bytes.Bytes], depth_cap: u64,
             let (name, path) = r.slurpfile_bind[slurp_idx]
             slurp_idx += 1
             if show is .Run && !bound_arg(vars, name) {
-                let value = argument_file("--slurpfile", name, path, depth_cap)?
+                let value = argument_file("--slurpfile", name, path, depth_cap, mut pipe_arg)?
                 vars.push(Var { name: name.clone(), value })
             }
         } else if f == "rawfile_bind" {
             let (name, path) = r.rawfile_bind[rawfile_idx]
             rawfile_idx += 1
             if show is .Run && !bound_arg(vars, name) {
-                let value = argument_file("--rawfile", name, path, depth_cap)?
+                let value = argument_file("--rawfile", name, path, depth_cap, mut pipe_arg)?
                 vars.push(Var { name: name.clone(), value })
             }
         } else if f == "pos" {
@@ -392,6 +469,7 @@ priv fn parse_raw_args_from_depth_target(raw: [std.bytes.Bytes], depth_cap: u64,
         filter,
         filter_path,
         vars,
+        pipe_arg,
         files,
         libraries,
         args: arg_values,
@@ -527,6 +605,9 @@ priv fn run_cfg(move cfg: Cli, stack_bytes: u64) -> u8 needs { std.sys.Fs, std.s
     }
     let only_ascii: bool = is_ascii(text)
     let ast: Ast = command_program(move text, move bound, move cfg.libraries, stack_bytes)?
+    if cfg.pipe_arg is .Some(_) && (!null_input_flag || files.len() != 0u64 || vars.len() != 1u64 || !pipe_filter(ast)) {
+        fail compile("a pipe binding that needs jq")
+    }
     let weighs: bool = weighs_values(ast.nodes, ast.vars)
     let folds: bool = folds_letters(ast.nodes, ast.vars)
     if folds && !(only_ascii && brings_only_ascii(ast.nodes, vars)) { fail compile("an odd letter may decide this") }
@@ -550,6 +631,12 @@ priv fn run_cfg(move cfg: Cli, stack_bytes: u64) -> u8 needs { std.sys.Fs, std.s
     ctx.to_terminal = std.sys.Stdio.is_tty(1)
     ctx.to_file = try { let _ = original.HostSys.lseek(1i32, 0i64, 1i32)?; !ctx.to_terminal } catch { std.os.Errno { .. } => false }
     try {
+        // From here on failures are reported here, never retried by the original.
+        if cfg.pipe_arg is .Some(pipe) {
+            let value = read_pipe_arg(pipe, ctx.ast.vars[1].name)?
+            observe_value_depth(mut ctx.ast, value)
+            ctx.ast.vars[1].value = move value
+        }
         if reads_source(ctx.ast) || (!raw_input && (cfg.seq || !(cfg.input_mode is .Values))) {
             run_pulling(mut ctx, files, raw_input, null_input_flag, cfg.input_mode)?
         } else if null_input_flag {

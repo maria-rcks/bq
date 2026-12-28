@@ -17,6 +17,7 @@ The way it is built, with musl and as one piece, comes from bcore, a sister proj
 **jq 1.7.1** (MIT). Its source package was downloaded and built, to run its tests.
 
 - In `src/` the author searched the C files for messages and their length limits, and opened parts of `builtin.c` and `jv_print.c`. Comments that came with `bjq` cite `execute.c` and `jv_unicode.c`, so its authors read those.
+- For pipe bindings, the author read `src/jv_file.c` and the UTF-8 boundary handling in `src/jv_unicode.c`.
 - The author wrote a program that reads jq's test files `jq.test`, `man.test`, `manonig.test`, `onig.test`, `base64.test` and `optional.test`, and looked at the cases that failed.
 
 **jq 1.8.1** (MIT). Built, and its tests run, for comparison.

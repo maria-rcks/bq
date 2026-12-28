@@ -17,9 +17,13 @@ bq checks the options and filter before consuming standard input. It can read re
 
 bq answers filters that are written plainly and use only what has been compared closely with jq: paths, pipes, `select`, `map`, `if`, `//`, objects and arrays, string formats, assignments to plain paths, `test`, `sub`, `gsub` and `scan` with simple patterns, and some 70 functions, with `-r`, `-j`, `-c`, `-n`, `-e`, `-a`, `-S`, `-M`, `--tab`, `--indent`, `--arg`, `--argjson`, `--slurpfile` and `--rawfile`. `jq/sure.blood` has the rules.
 
+With `-n`, one `--rawfile` or `--slurpfile` binding and no input files, bq can read a pipe itself for the filters `$x` and `$x | length`, where `x` is the name of the binding. It checks the filter before opening the pipe. This works with Bash's `<(...)`, named pipes and piped `/dev/stdin`.
+
+End JSON values with a newline when piping them to `--slurpfile`. jq 1.7.1 can omit a final number, boolean or null that ends exactly at a 4,096-byte block boundary. bq follows that behavior for pipes.
+
 These always go to the original:
 
-- `--slurpfile` and `--rawfile` when the binding reads from a pipe or any other non-regular file. This includes Bash's `<(...)` and `/dev/stdin` when stdin is a pipe. bq leaves the pipe unopened so jq gets all the data. If jq is missing, bq reports the error and exits 127.
+- other filters with pipe bindings, calls that combine a pipe with another binding or input file, and bindings that read from devices. If jq is missing, bq leaves the pipe unread, reports the error and exits 127.
 - several input files, a file that can't be read, and a terminal as output
 - a filter or command line with a mistake in it, so that the message is jq's own
 - `def`, `reduce`, `foreach`, `try`, `label`, `?//`, comments, dates, `input`, `halt`, and any function that isn't in the list

@@ -12,27 +12,37 @@ ln -s fifo "$d/link"
 ln -s data "$d/file"
 
 run() { timeout 5 bash -c 'exec -a jq "$@"' _ "$bin" -cn "$@"; }
+native() { BLOOD_JQ_ORIGINAL=$d/missing run "$@"; }
 # Make fresh pipes for each program. A second open of the FIFO would wait forever.
 call() {
     case "$1" in
-        slurp) run --slurpfile x <(cat "$d/data") '$x' ;;
-        raw) run --rawfile x <(printf 'a\0b\n') '$x' ;;
+        slurp) native --slurpfile x <(cat "$d/data") '$x' ;;
+        raw) native --rawfile x <(printf 'a\0b\n') '$x' ;;
+        length) printf '%131072s' a | native --rawfile x /dev/stdin '$x | length' ;;
+        split) native --slurpfile x <(printf '%4094s' ' '; printf '"abc"\ntrue') '$x | length' ;;
+        boundary) native --slurpfile x <(printf '%4096s' '1 2') '$x' ;;
+        unicode) native --rawfile x <(printf '%4095s\xf0\x9f\x94\xa5' '') '$x' ;;
+        invalid) native --rawfile x <(printf '%4094s\xe2abc' '') '$x' ;;
         both) run --slurpfile x <(cat "$d/data") --rawfile y <(printf 'a\0b\n') 'def f: [$x,$y]; f' ;;
-        bad) run --slurpfile x <(printf '1 {') '$x' ;;
+        bad) native --slurpfile x <(printf '1 {') '$x' ;;
+        earlier) run --slurpfile x <(printf '1 {') --rawfile y "$d/missing" '$undefined' ;;
+        later) run --rawfile x <(cat "$d/data") --slurpfile y <(printf '{') '$x' ;;
+        args) run --rawfile x <(cat "$d/data") '$ARGS.named' ;;
         stdin) printf '%131072s' a | run --rawfile x /dev/stdin 'def f: $x; f | length' ;;
-        fifo)
+        fifo|direct)
             timeout 5 bash -c 'cat "$1" > "$2"' _ "$d/data" "$d/fifo" &
-            run --slurpfile x "$d/link" 'def f: $x; f' ;;
-        regular) BLOOD_JQ_ORIGINAL=$d/missing run --slurpfile x "$d/data" --rawfile y "$d/file" '[$x,$y]' ;;
-        ignored) BLOOD_JQ_ORIGINAL=$d/missing run --arg x kept --rawfile x "$d/fifo" '$x' ;;
+            if [ "$1" = direct ]; then native --slurpfile x "$d/link" '$x'
+            else run --slurpfile x "$d/link" 'def f: $x; f'; fi ;;
+        regular) native --slurpfile x "$d/data" --rawfile y "$d/file" '[$x,$y]' ;;
+        ignored) native --arg x kept --rawfile x "$d/fifo" '$x' ;;
     esac
 }
-for name in slurp raw both bad stdin fifo regular ignored; do
+for name in slurp raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
     bin=$old want=0
     call "$name" > "$d/want" 2> "$d/error" || want=$?
     bin=$new got=0
     call "$name" > "$d/out" 2> "$d/err" || got=$?
-    if [ "$name" = bad ]; then [ "$want" = 2 ]; else [ "$want" = 0 ]; fi
+    case "$name" in bad|earlier|later) [ "$want" = 2 ] ;; *) [ "$want" = 0 ] ;; esac
     if [ "$got" != "$want" ] || ! cmp "$d/want" "$d/out" || ! cmp "$d/error" "$d/err"; then
         echo "$name: expected exit $want, got $got" >&2
         cat "$d/err" >&2
@@ -40,11 +50,29 @@ for name in slurp raw both bad stdin fifo regular ignored; do
     fi
 done
 
+# Keep a writer open. A full bad block is enough to fail, and the following
+# bytes must still be there for the next reader.
+for bin in "$old" "$new"; do
+    exec 3<> "$d/fifo"
+    printf ']%4095s' '' >&3
+    got=0
+    native --slurpfile x /dev/fd/3 '$x' > "$d/out" 2> "$d/err" || got=$?
+    [ "$got" = 2 ] && [ ! -s "$d/out" ] || exit 1
+    if [ "$bin" = "$old" ]; then cp "$d/err" "$d/error"; else cmp "$d/err" "$d/error"; fi
+    exec 3<&-
+    exec 3< <(printf ']%4095srest' '')
+    got=0
+    native --slurpfile x /dev/fd/3 '$x' > "$d/out" 2> "$d/err" || got=$?
+    [ "$got" = 2 ] && [ ! -s "$d/out" ] || exit 1
+    printf rest | cmp - /dev/fd/3
+    exec 3<&-
+done
+
 # A failed hand-off must leave every byte available to the caller.
 for opt in --rawfile --slurpfile; do
     exec 3< <(cat "$d/data")
     got=0
-    BLOOD_JQ_ORIGINAL=$d/missing run "$opt" x /dev/fd/3 'def f: $x; f' > "$d/out" 2> "$d/err" || got=$?
+    native "$opt" x /dev/fd/3 'def f: $x; f' > "$d/out" 2> "$d/err" || got=$?
     [ "$got" = 127 ] && [ ! -s "$d/out" ] && grep -Fq "$d/missing" "$d/err" || exit 1
     cmp "$d/data" - <&3
     exec 3<&-
