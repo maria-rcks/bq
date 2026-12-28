@@ -141,6 +141,15 @@ call() {
         cells_outer) printf '[[1]] 42 [false]\n' | native -e --slurpfile x /dev/stdin '$x[][0][0]?' ;;
         cells_inner) printf '[[1]] [false] 42\n' | native --slurpfile x /dev/stdin '$x[][0]?[-1]' ;;
         cells_tail) printf '%4096s{' '[[1]] [false] ' | native -e --slurpfile x /dev/stdin '$x[][0][-1]' ;;
+        lengths) printf 'null "é😀" [] [1,2] {"a":1} -2.50 -0 1e-12\n' | native -e --slurpfile x /dev/stdin '$x[] | length' ;;
+        length_first) native -e --slurpfile x <(printf '"abc"\n'; sleep .02; printf 'true\n') '$x[0] | length' ;;
+        length_last) native -e --slurpfile x <(printf 'true -42\n') '$x[-1]? | length' ;;
+        length_missing) native -e --slurpfile x <(:) '$x[0] | length' ;;
+        length_empty) native -e --slurpfile x <(:) '$x[]? | length' ;;
+        length_bool) printf '[1] null false 2\n' | native -e --slurpfile x /dev/stdin '$x[]? | length' ;;
+        length_error) native --slurpfile x <(printf 'true\n') '$x[0]? | length' ;;
+        length_tail) printf '%4096s{' '[] true ' | native -e --slurpfile x /dev/stdin '$x[] | length' ;;
+        length_late) printf '%4096s{' '"abc" ' | native -e --slurpfile x /dev/stdin '$x[0] | length' ;;
         raw) native --rawfile x <(printf 'a\0b\n') '$x' ;;
         length) printf '%131072s' a | native --rawfile x /dev/stdin '$x | length' ;;
         split) native --slurpfile x <(printf '%4094s' ' '; printf '"abc"\ntrue') '$x | length' ;;
@@ -176,6 +185,7 @@ for name in slurp first last second penultimate missing before_start upper lower
             rows_first rows_last rows_skip rows_empty rows_upper rows_lower rows_error rows_object rows_tail \
             item_each item_last item_skip item_empty item_upper item_lower item_row_error item_field_error item_tail \
             cells_each cells_first cells_skip cells_empty cells_bounds cells_outer cells_inner cells_tail \
+            lengths length_first length_last length_missing length_empty length_bool length_error length_tail length_late \
             raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
     bin=$old want=0
     call "$name" > "$d/want" 2> "$d/error" || want=$?
@@ -194,16 +204,19 @@ for name in slurp first last second penultimate missing before_start upper lower
         rows_first|rows_upper|rows_lower) [ "$want" = 1 ] ;;
         item_each|item_upper|item_lower) [ "$want" = 1 ] ;;
         cells_each|cells_bounds) [ "$want" = 1 ] ;;
+        length_tail|length_late) [ "$want" = 2 ] ;;
         quoted_tail|strict_tail|quoted_bad|nested_tail|files_tail|rows_tail|item_tail|cells_tail) [ "$want" = 2 ] ;;
         bad|broken|tail|bad_tail|earlier|later|optional_tail|field_tail|opt_tail|index_tail|each_tail|key_tail) [ "$want" = 2 ] ;;
         none|optional_none|opt_scalar|opt_array|index_skip|each_skip|each_empty|key_skip) [ "$want" = 4 ] ;;
         strict_empty|nested_empty|files_empty|rows_empty|item_empty|cells_empty) [ "$want" = 4 ] ;;
+        length_empty) [ "$want" = 4 ] ;;
         field_number|field_array|index_error|strict_number|strict_array) [ "$want" = 5 ] ;;
         quoted_number|quoted_array|quoted_short|quoted_long) [ "$want" = 5 ] ;;
         quoted_scalar|quoted_list|quoted_29|quoted_30) [ "$want" = 5 ] ;;
         nested_outer|nested_inner|files_outer|files_inner) [ "$want" = 5 ] ;;
         rows_error|rows_object|item_row_error|item_field_error) [ "$want" = 5 ] ;;
         cells_outer|cells_inner) [ "$want" = 5 ] ;;
+        length_bool|length_error) [ "$want" = 5 ] ;;
         *) [ "$want" = 0 ] ;;
     esac
     if [ "$got" != "$want" ] || ! cmp "$d/want" "$d/out" || ! cmp "$d/error" "$d/err"; then
@@ -248,8 +261,17 @@ unread --rawfile '$x[]'
 unread --rawfile '$x[]?'
 unread --rawfile '$x[0]?'
 unread --rawfile '$x[-2]?'
-unread --slurpfile '$x[]? | length'
-unread --slurpfile '$x[] | length'
+unread --rawfile '$x[] | length'
+unread --rawfile '$x[0] | length'
+unread --slurpfile '$x[][0] | length'
+unread --slurpfile '$x[0][-1] | length'
+unread --slurpfile '$x[536870912] | length'
+unread --slurpfile '$x[-536870912]? | length'
+unread --slurpfile '$x[1.5] | length'
+unread --slurpfile '$x[1-1] | length'
+unread --slurpfile '$x[] | length?'
+unread --slurpfile '$x[0] | length | length'
+unread --slurpfile '$x[] | type'
 unread --slurpfile '$x[536870912]'
 unread --slurpfile '$x[-536870912]'
 unread --slurpfile '$x[1.5]'
