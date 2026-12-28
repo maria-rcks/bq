@@ -19,6 +19,13 @@ call() {
         slurp) native --slurpfile x <(cat "$d/data") '$x' ;;
         first) printf '{"id":1}\n{"id":2}\n' | native --slurpfile rows /dev/stdin '$rows[0]' ;;
         last) native --slurpfile rows <(printf '1\n'; sleep .02; printf '2\n') '$rows[-1]' ;;
+        second) printf '1 2 3 4\n' | native -e --slurpfile rows /dev/stdin '$rows[1]' ;;
+        penultimate) native -e --slurpfile rows <(printf '1 2\n'; sleep .02; printf '3 4\n') '$rows[-2]' ;;
+        missing) native -e --slurpfile rows <(cat "$d/data") '$rows[2]' ;;
+        before_start) native -e --slurpfile rows <(cat "$d/data") '$rows[-3]' ;;
+        upper) native -e --slurpfile rows <(:) '$rows[536870911]' ;;
+        lower) native -e --slurpfile rows <(:) '$rows[-536870911]' ;;
+        bad_tail) native --slurpfile rows <(printf '1 2 3\n{') '$rows[1]' ;;
         empty) native -e --slurpfile rows <(:) '$rows[-1]' ;;
         broken) native --slurpfile rows <(printf '1\n{') '$rows[0]' ;;
         each) native -e --slurpfile rows <(printf 'null\n'; sleep .02; printf '{"id":2}\n') '$rows[]' ;;
@@ -45,14 +52,15 @@ call() {
         ignored) native --arg x kept --rawfile x "$d/fifo" '$x' ;;
     esac
 }
-for name in slurp first last empty broken each none null tail raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
+for name in slurp first last second penultimate missing before_start upper lower bad_tail empty broken \
+            each none null tail raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
     bin=$old want=0
     call "$name" > "$d/want" 2> "$d/error" || want=$?
     bin=$new got=0
     call "$name" > "$d/out" 2> "$d/err" || got=$?
     case "$name" in
-        empty|null) [ "$want" = 1 ] ;;
-        bad|broken|tail|earlier|later) [ "$want" = 2 ] ;;
+        empty|null|missing|before_start|upper|lower) [ "$want" = 1 ] ;;
+        bad|broken|tail|bad_tail|earlier|later) [ "$want" = 2 ] ;;
         none) [ "$want" = 4 ] ;;
         *) [ "$want" = 0 ] ;;
     esac
@@ -97,8 +105,11 @@ unread --rawfile '$x[-1]'
 unread --rawfile '$x[]'
 unread --slurpfile '$x[]?'
 unread --slurpfile '$x[] | length'
-unread --slurpfile '$x[1]'
-unread --slurpfile '$x[-2]'
+unread --slurpfile '$x[536870912]'
+unread --slurpfile '$x[-536870912]'
+unread --slurpfile '$x[1.5]'
+unread --slurpfile '$x[-2.5]'
+unread --slurpfile '$x[-(1+1)]'
 unread --slurpfile '$x[1-1]'
 unread --slurpfile '$x[0].id'
 unread --slurpfile '$x[0]?'

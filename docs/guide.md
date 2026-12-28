@@ -17,7 +17,9 @@ bq checks the options and filter before consuming standard input. It can read re
 
 bq answers filters that are written plainly and use only what has been compared closely with jq: paths, pipes, `select`, `map`, `if`, `//`, objects and arrays, string formats, assignments to plain paths, `test`, `sub`, `gsub` and `scan` with simple patterns, and some 70 functions, with `-r`, `-j`, `-c`, `-n`, `-e`, `-a`, `-S`, `-M`, `--tab`, `--indent`, `--arg`, `--argjson`, `--slurpfile` and `--rawfile`. `jq/sure.blood` has the rules.
 
-With `-n`, one `--rawfile` or `--slurpfile` binding and no input files, bq can read a pipe itself for the filters `$x` and `$x | length`, where `x` is the name of the binding. With `--slurpfile`, it also handles `$x[0]`, `$x[-1]` and `$x[]` for the first, last or all values. It checks the filter before opening the pipe and reads the whole binding before printing any values. This works with Bash's `<(...)`, named pipes and piped `/dev/stdin`.
+With `-n`, one `--rawfile` or `--slurpfile` binding and no input files, bq can read a pipe itself for the filters `$x` and `$x | length`, where `x` is the name of the binding. It checks the filter before opening the pipe and reads the whole binding before printing any values. This works with Bash's `<(...)`, named pipes and piped `/dev/stdin`.
+
+With `--slurpfile`, bq also handles `$x[]` and literal integer indexes from −536,870,911 to 536,870,911. `$x[1]` selects the second value and `$x[-2]` the second to last. A missing value gives `null`.
 
 End JSON values with a newline when piping them to `--slurpfile`. jq 1.7.1 can omit a final number, boolean or null that ends exactly at a 4,096-byte block boundary. bq follows that behavior for pipes.
 

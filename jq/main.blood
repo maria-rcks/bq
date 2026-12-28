@@ -287,7 +287,7 @@ priv fn pipe_contents(fd: std.os.Fd, raw: bool) -> Value needs { std.sys.Fs } fa
 }
 
 /// The sole binding follows the built-in $ARGS. A slurpfile always binds an
-/// array, so iteration and first or last lookup are safe even when it is empty.
+/// array, so iteration and literal index lookups are safe even when it is empty.
 priv fn pipe_filter(ast: Ast, pipe: PipeArg) -> bool {
     let root = ast.nodes[ast.root.raw]
     if root is .Var { index: 1u64 } { return true }
@@ -295,12 +295,15 @@ priv fn pipe_filter(ast: Ast, pipe: PipeArg) -> bool {
         if !(ast.nodes[left.raw] is .Var { index: 1u64 }) { return false }
         return match ast.nodes[right.raw] {
             .Call { op: .Length, arg: .None } => true,
-            .Iterate { optional: false } | .Index { index: 0i64, optional: false } => !pipe.raw,
-            // The parser keeps -1 as a negation, so [-1] uses a dynamic index.
+            .Iterate { optional: false } => !pipe.raw,
+            .Index { index, optional: false } => !pipe.raw && index >= 0i64 && index <= MAX_ARRAY_INDEX,
+            // The parser keeps the minus sign as a negation. Check the literal
+            // before negation turns it into a double and loses its spelling.
             .DynIndex { target, key, optional: false } => {
                 if pipe.raw || !(ast.nodes[target.raw] is .Identity) { return false }
                 let .Negate { operand } = ast.nodes[key.raw] else { return false }
-                ast.nodes[operand.raw] is .Literal { value: .Number { value: n } } && n.text == "1"
+                let .Literal { value: .Number { value: n } } = ast.nodes[operand.raw] else { return false }
+                canon_i64_text(n.text) is .Some(magnitude) && magnitude > 0i64 && magnitude <= MAX_ARRAY_INDEX
             },
             _ => false,
         }
