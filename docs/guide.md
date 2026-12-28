@@ -23,6 +23,8 @@ With `--slurpfile`, bq also handles `$x[]` and literal integer indexes from −5
 
 Use `$x[] | length` for the length of each row or `$x[0] | length` for the first row. Strings count Unicode code points, arrays count elements and objects count keys. Numbers give their absolute value. A null or missing row gives `0`. A boolean stops the filter with exit status 5 and keeps earlier results, even with `$x[]? | length`. With `-e`, iterating an empty file exits 4.
 
+You can also measure one literal field with `$x[].id | length` or `$x[0]["a-b"] | length`. A missing or null field gives `0`. Use `$x[].id? | length` to skip rows where looking up `id` would fail. A boolean `id` still causes a length error.
+
 An index or iteration can be followed by up to two literal fields, as in `$x[0].user.id` or `$x[].user.id`. A missing row, a null row or a missing field gives `null`. Each `?` applies only to its own step. For example, `$x[].user?.id` skips a numeric row but still reports a type error if `user` is a number. Use `$x[].user?.id?` to skip both. With `-e`, no output gives exit status 4 and a final result of `false` or `null` gives status 1.
 
 If a row or one of its fields holds an array, you can follow it with one literal integer index in the same range. For array rows, `$x[][0]` selects the first item from each row and `$x[0][-1]` the last item from the first row. For arrays inside objects, use `$x[].files[0]` or `$x[0].files[-1]`. An empty array or a null row gives `null`. Use `$x[][0]?` to skip rows that are neither arrays nor null.
