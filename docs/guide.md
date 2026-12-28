@@ -27,6 +27,8 @@ You can also use `length` after one or two literal field lookups, as in `$x[].id
 
 For array rows, `$x[][0] | length` measures the first item in each row and `$x[0][-1] | length` measures the last item in the first row. Missing or null items give `0`. Use `$x[][0]? | length` to skip rows that are neither arrays nor null.
 
+To measure a field on an array item, use `$x[][0].id | length` or `$x[0][-1].id | length`. In `$x[0][-1]?.id? | length`, the first `?` skips an invalid index lookup and the second skips an invalid field lookup. A missing `id` gives `0`, while a boolean `id` causes a length error.
+
 For an array in a field, use `$x[].files[0] | length` or `$x[0].files[-1] | length`. In `$x[].files?[0]? | length`, the first `?` skips rows where the field lookup fails and the second skips values that cannot be indexed by number. A missing field or an empty array still gives `0`.
 
 An index or iteration can be followed by up to two literal fields, as in `$x[0].user.id` or `$x[].user.id`. A missing row, a null row or a missing field gives `null`. Each `?` applies only to its own step. For example, `$x[].user?.id` skips a numeric row but still reports a type error if `user` is a number. Use `$x[].user?.id?` to skip both. With `-e`, no output gives exit status 4 and a final result of `false` or `null` gives status 1.
