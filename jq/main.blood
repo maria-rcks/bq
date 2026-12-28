@@ -312,13 +312,12 @@ priv fn pipe_filter(ast: Ast, pipe: PipeArg) -> bool {
         return !pipe.raw && (ast.nodes[right.raw] is .Iterate || pipe_index(ast, right))
     }
     if pipe.raw { return false }
-    // After the row selector, allow up to two literal steps, at most one
-    // of them an index, as in $x[][0].id or $x[].files[0].
-    let last_field = ast.nodes[right.raw] is .Field
-    if !last_field && !pipe_index(ast, right) { return false }
+    // Each of the two steps after a row selector can be a literal field
+    // or a bounded integer index, as in $x[].files[0] or $x[][0][-1].
+    if !(ast.nodes[right.raw] is .Field) && !pipe_index(ast, right) { return false }
     let rows = left
     if ast.nodes[left.raw] is .Pipe { left: base, right: middle } && ast.nodes[base.raw] is .Pipe {
-        if !(ast.nodes[middle.raw] is .Field) && !(last_field && pipe_index(ast, middle)) { return false }
+        if !(ast.nodes[middle.raw] is .Field) && !pipe_index(ast, middle) { return false }
         rows = base
     }
     let .Pipe { left: binding, right: step } = ast.nodes[rows.raw] else { return false }

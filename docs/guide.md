@@ -25,7 +25,9 @@ An index or iteration can be followed by up to two literal fields, as in `$x[0].
 
 If a row or one of its fields holds an array, you can follow it with one literal integer index in the same range. For array rows, `$x[][0]` selects the first item from each row and `$x[0][-1]` the last item from the first row. For arrays inside objects, use `$x[].files[0]` or `$x[0].files[-1]`. An empty array or a null row gives `null`. Use `$x[][0]?` to skip rows that are neither arrays nor null.
 
-For array rows, one literal field can follow the item index. `$x[][0].id` reads the first item's ID from each row. `$x[0][-1].name` reads the last item's name from the first row. In `$x[][0]?.id?`, the first `?` suppresses type errors at `[0]` and the second at `.id`. Null rows and null items still produce `null`.
+For array rows, one literal field or another bounded integer index can follow the item index. `$x[][0].id` reads the first item's ID from each row. `$x[0][-1].name` reads the last item's name from the first row.
+
+For nested arrays, `$x[][0][-1]` reads the last element of each row's first array. `$x[0][0][1]` reads the second element of the first row's first array. In `$x[][0]?[-1]?`, each `?` suppresses type errors at its own index. Null rows and null items still produce `null`.
 
 To read a simple field from each row, use `$x[].id` or `$x[]?.id`. Null rows and missing fields produce `null`. On a string, number, boolean or array, bq keeps the earlier results, reports a type error and exits 5. A JSON parse error, even in the last row, prevents bq from printing any results.
 
