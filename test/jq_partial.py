@@ -464,6 +464,30 @@ for text in ("{", "def f: 1", "def length: 7;"):
     open(home + "/.jq", "w").write(text); x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", "length"], executable=b, input=D.encode(), capture_output=True, env=os.environ | {"HOME": home}) for b in (OLD, NEW))); F.append(text)
     if x != y: bad += 1; print("DIFFERENT with ~/.jq", text, x, y)
 shutil.rmtree(home)
+# Repeated group keys must use the last field value, preserve the first row
+# of each group in jq order and validate the rest of the row. Disable hand-off.
+group_env = os.environ | {"HOME": P + ".home", "BLOOD_JQ_ORIGINAL": P + ".missing"}
+for t in (
+    br'[{"kind":"z","id":1},{"kind":"a"},{"kind":null},{},null,{"kind":true},{"kind":false},{"kind":2},{"kind":2.0},{"kind":[]},{"kind":{}}]',
+    br'[{"kind":"z"},{"kind":"a"},{"kind":"z","kind":"a"},{"kind":"z","k\u0069nd":"a"},{"k\u0069nd":"z","kind":"a"},{"kind":"\u0061"},{"kind":"z","other":[{"kind":"a"}]}]',
+    br'[{"kind":"z"},{"kind":"a","kind":{"x":1}},{"kind":[],"kind":"z"},{"kind":"z","kind":null},{}]',
+    br'[{"kind":{"x":2}},{"kind":{"x":1}},{"kind":{"x":2},"kind":{}},{"kind":{"x":2}}]',
+    br'[{"kind":"a"},{"kind":"a","tail":[1,]}]',
+    br'[{"kind":"a"},{"kind":"a","tail":{"bad":"\q"}}]',
+    br'[{"kind":"a"},{"kind":"a"},2]',
+    b'[{"kind":"a"},' + b' ' * 65512 + br'{"kind":"a","k\u0069nd":"b"},{"kind":"b"}]',
+):
+    with open(P, "wb") as data:
+        data.write(t)
+    for f in ("group_by(.kind)|map({k:.[0].kind,n:length})", "unique_by(.kind)", "group_by(.kind.x)|map(length)"):
+        results = []
+        for b in (OLD, NEW):
+            p = subprocess.run(["jq", "-c", f, P], executable=b, capture_output=True, env=group_env)
+            results.append((p.returncode, p.stdout, p.stderr))
+        F.append(f)
+        if results[0] != results[1]:
+            bad += 1
+            print("DIFFERENT group", t[-80:], f, *results)
 # `nan` in all its spellings, in a file, a pipe and a file as standard input, under everything that weighs values
 for t in (b"[[nan],[nan]]", b"[NaN,1,nan]", b'[{"a":nan,"v":1},{"a":nan,"v":2},{"a":1}]', b"[[-nan],[nan1]]", b"nan", b'["nan","banana"]', b"[1e1000,-1e1000]", b"[1e308,1e308,-1e308,-1e308]", b"[[Infinity,-Infinity]]", b"[[1" + b"0" * 250 + b"e99,-1" + b"0" * 250 + b"e99]]", b'[{"a":Infinity,"b":-Infinity},{"a":Infinity,"b":-Infinity}]', b"[-Infinity,-1e999]", b"[1e999,Infinity,1.00]", b"[inf,1e309,-1e-400]", b"[1" + b"0" * 400 + b",Infinity]", b"[9007199254740993,9007199254740992,9007199254740993.0]", b'["info","Infinity","1e999","3e123"]', b" " * 1048575 + b"[[nan],[nan]]", b" " * 1048570 + b"[[nan],[nan]]"):
     open(P, "wb").write(t)
