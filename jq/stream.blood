@@ -113,6 +113,7 @@ priv enum SlurpPlan {
     Groups { key: NodeId, project: Option<Summary>, tail: Vec<NodeId> },
     Reduce { id: NodeId, tail: Vec<NodeId> },
     Count { validate: Option<NodeId>, tail: Vec<NodeId> },
+    RecurseCount { body: NodeId },
     Nth { index: u64, tail: Vec<NodeId> },
     Last { tail: Vec<NodeId> },
     MapInto { map_steps: Vec<NodeId>, tail: Vec<NodeId> },
@@ -317,6 +318,11 @@ priv fn make_ctx(move ast: Ast, opts: RunOptions) -> Ctx {
     let slurp_plan = slurp_plan_of(ast, ast.root)
     let row_fast = slurp_fast_plan(ast, slurp_plan)
     let direct = direct_plan(ast, opts)
+    // A large root array can be counted one element at a time. Keep the
+    // ordinary evaluator for individual rows with duplicate keys or loose JSON.
+    if direct is .Document { plan: .RecurseCount { body } } {
+        slurp_plan = .RecurseCount { body }
+    }
     let slots = match direct {
         .Fields { plan } | .ByKey { plan, .. } => plan.slot_count,
         .Array { plan } => if plan.elem is .Some(f) { f.slot_count } else { 0u64 },
@@ -565,6 +571,7 @@ priv fn slurp_feed_checked(mut ctx: Ctx, move value: Value, shallow: bool) needs
                 let slot = ensure_fold(mut ctx.ast, id)?
                 reduce_row(mut ctx.ast, id, slot, move value)?
             },
+            .RecurseCount { body } => ctx.slurp_count += eval_count_unwrapped(mut ctx.ast, body, value)?,
             .Count { validate, .. } => {
                 if validate is .Some(id) { let _ = eval_count_unwrapped(mut ctx.ast, id, value)? }
                 ctx.slurp_count += 1
@@ -628,6 +635,7 @@ priv fn finish_slurp(mut ctx: Ctx) -> Value needs { QueryHost } fails { Fault } 
         } else {
             ctx.held.pop() ?? decode_document(ctx.last_doc.view_of(), ctx.depth_cap)?
         },
+        .RecurseCount { .. } => number_of((ctx.slurp_count + 1u64).to_f64()),
         .Count { .. } => number_of(ctx.slurp_count.to_f64()),
         .MapCount { .. } => {
             let _ = finish_virtual_array_depth(mut ctx.ast, ctx.slurp_count, ctx.slurp_max_depth)?
@@ -642,7 +650,8 @@ priv fn slurped(mut ctx: Ctx) needs { std.sys.Stdio, QueryHost } fails { Fault }
     if pending is .Some(err) { fail err }
     let all_shallow = ctx.slurp_all_shallow && (ctx.slurp_plan is .Hold | .Collect | .MapInto { .. } | .Count { .. } | .MapCount { .. })
     let value = finish_slurp(mut ctx)?
-    let rest = match ctx.slurp_plan {
+    let rest: Vec<NodeId> = match ctx.slurp_plan {
+        .RecurseCount { .. } => [],
         .Hold | .Collect => {
             run_value_checked(mut ctx, move value, all_shallow)?
             return
@@ -843,6 +852,14 @@ priv fn pump(mut c: Cursor, eof: bool, mut ctx: Ctx) needs { std.sys.Stdio, Quer
                         if cur >= data.len || (data[cur] != '{' && data[cur] != '[' && data[cur] != '"') { break }
                     }
                     if added > 0u64 { ctx.slurp_count += added; document_done(mut ctx); pos = cur; continue }
+                }
+            }
+            if !chunk_has_del && !(c.rows is .Outside) && ctx.slurp_plan is .RecurseCount && ctx.slurp_err is .None {
+                let row = fast_recurse_kind_at(mut ctx.out, mut ctx.dup, data, at, false, ctx.style, 0u8, mut ctx.slurp_count)
+                if row is .Emitted { end, .. } {
+                    c.rows = .Separator
+                    pos = end
+                    continue
                 }
             }
             let jumped: Option<u64> = if bad_escape || (data[at] != '[' && data[at] != '{' && data[at] != '"') {
@@ -1191,7 +1208,7 @@ priv fn read_file_with_caps(path: std.path.OsPath, mut c: Cursor, mut ctx: Ctx, 
             let st_opt: Option<std.sys.Stat> = stat_opt_fd(opt_fd)
             if st_opt is .Some(st) && (st.kind is std.sys.FileKind.File) && st.len > 0u64 {
                 if st.len >= 2u64 * PART && can_go_ahead(ctx) { ahead = .Some(st.len) }
-                if hint_cap > 0u64 && st.len <= hint_cap {
+                if hint_cap > 0u64 && st.len <= hint_cap && !(ctx.slurp_plan is .RecurseCount) {
                     // Include READ_SPARE headroom so the confirming EOF read_some does not reallocate.
                     let need: u64 = st.len + std.sys.READ_SPARE
                     if need > c.buf.cap() { c.buf = std.bytes.Bytes.with_capacity(need) }

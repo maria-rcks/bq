@@ -705,6 +705,7 @@ priv enum DocFast {
     Keys { sorted: bool },
     SortNums { unique: bool },
     RecurseKind { mask: u8 },
+    RecurseCount { body: NodeId },
     MapNum { op: BinOp, rhs: f64, rint: i64, is_int: bool, wrap: bool },
 }
 
@@ -748,6 +749,9 @@ priv fn doc_fast_of(ast: Ast, root: NodeId, fmt: Format) -> Option<DocFast> {
     if rev.len() == 2u64 && is_length_call(ast, rev[0u64]) {
         if ast.nodes[rev[1u64].raw] is Node.Call { op: .Keys | .KeysUnsorted, arg: .None } {
             return .Some(DocFast.KeysLen)
+        }
+        if ast.nodes[rev[1u64].raw] is Node.Array { body: .Some(body) } && ast.nodes[body.raw] is Node.Recurse {
+            return .Some(DocFast.RecurseCount { body })
         }
         return .None
     }
