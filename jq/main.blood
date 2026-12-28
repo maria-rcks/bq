@@ -287,7 +287,7 @@ priv fn pipe_contents(fd: std.os.Fd, raw: bool) -> Value needs { std.sys.Fs } fa
 }
 
 /// The sole binding follows the built-in $ARGS. A slurpfile always binds an
-/// array, so its first and last elements are safe even when it is empty.
+/// array, so iteration and first or last lookup are safe even when it is empty.
 priv fn pipe_filter(ast: Ast, pipe: PipeArg) -> bool {
     let root = ast.nodes[ast.root.raw]
     if root is .Var { index: 1u64 } { return true }
@@ -295,7 +295,7 @@ priv fn pipe_filter(ast: Ast, pipe: PipeArg) -> bool {
         if !(ast.nodes[left.raw] is .Var { index: 1u64 }) { return false }
         return match ast.nodes[right.raw] {
             .Call { op: .Length, arg: .None } => true,
-            .Index { index: 0i64, optional: false } => !pipe.raw,
+            .Iterate { optional: false } | .Index { index: 0i64, optional: false } => !pipe.raw,
             // The parser keeps -1 as a negation, so [-1] uses a dynamic index.
             .DynIndex { target, key, optional: false } => {
                 if pipe.raw || !(ast.nodes[target.raw] is .Identity) { return false }

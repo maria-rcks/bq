@@ -21,6 +21,10 @@ call() {
         last) native --slurpfile rows <(printf '1\n'; sleep .02; printf '2\n') '$rows[-1]' ;;
         empty) native -e --slurpfile rows <(:) '$rows[-1]' ;;
         broken) native --slurpfile rows <(printf '1\n{') '$rows[0]' ;;
+        each) native -e --slurpfile rows <(printf 'null\n'; sleep .02; printf '{"id":2}\n') '$rows[]' ;;
+        none) native -e --slurpfile rows <(:) '$rows[]' ;;
+        null) printf '1\nnull\n' | native -e --slurpfile rows /dev/stdin '$rows[]' ;;
+        tail) printf '%4096s{' '1 ' | native --slurpfile rows /dev/stdin '$rows[]' ;;
         raw) native --rawfile x <(printf 'a\0b\n') '$x' ;;
         length) printf '%131072s' a | native --rawfile x /dev/stdin '$x | length' ;;
         split) native --slurpfile x <(printf '%4094s' ' '; printf '"abc"\ntrue') '$x | length' ;;
@@ -41,12 +45,17 @@ call() {
         ignored) native --arg x kept --rawfile x "$d/fifo" '$x' ;;
     esac
 }
-for name in slurp first last empty broken raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
+for name in slurp first last empty broken each none null tail raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
     bin=$old want=0
     call "$name" > "$d/want" 2> "$d/error" || want=$?
     bin=$new got=0
     call "$name" > "$d/out" 2> "$d/err" || got=$?
-    case "$name" in empty) [ "$want" = 1 ] ;; bad|broken|earlier|later) [ "$want" = 2 ] ;; *) [ "$want" = 0 ] ;; esac
+    case "$name" in
+        empty|null) [ "$want" = 1 ] ;;
+        bad|broken|tail|earlier|later) [ "$want" = 2 ] ;;
+        none) [ "$want" = 4 ] ;;
+        *) [ "$want" = 0 ] ;;
+    esac
     if [ "$got" != "$want" ] || ! cmp "$d/want" "$d/out" || ! cmp "$d/error" "$d/err"; then
         echo "$name: expected exit $want, got $got" >&2
         cat "$d/err" >&2
@@ -85,6 +94,9 @@ unread --rawfile 'def f: $x; f'
 unread --slurpfile 'def f: $x; f'
 unread --rawfile '$x[0]'
 unread --rawfile '$x[-1]'
+unread --rawfile '$x[]'
+unread --slurpfile '$x[]?'
+unread --slurpfile '$x[] | length'
 unread --slurpfile '$x[1]'
 unread --slurpfile '$x[-2]'
 unread --slurpfile '$x[1-1]'
