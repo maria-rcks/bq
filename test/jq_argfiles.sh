@@ -32,6 +32,12 @@ call() {
         none) native -e --slurpfile rows <(:) '$rows[]' ;;
         null) printf '1\nnull\n' | native -e --slurpfile rows /dev/stdin '$rows[]' ;;
         tail) printf '%4096s{' '1 ' | native --slurpfile rows /dev/stdin '$rows[]' ;;
+        optional_each) native -e --slurpfile rows <(printf 'null\n'; sleep .02; printf '2\n') '$rows[]?' ;;
+        optional_none) native -e --slurpfile rows <(:) '$rows[]?' ;;
+        optional_first) native -e --slurpfile rows <(cat "$d/data") '$rows[0]?' ;;
+        optional_missing) native -e --slurpfile rows <(:) '$rows[1]?' ;;
+        optional_negative) native -e --slurpfile rows <(cat "$d/data") '$rows[-2]?' ;;
+        optional_tail) printf '1 2\n{' | native --slurpfile rows /dev/stdin '$rows[0]?' ;;
         raw) native --rawfile x <(printf 'a\0b\n') '$x' ;;
         length) printf '%131072s' a | native --rawfile x /dev/stdin '$x | length' ;;
         split) native --slurpfile x <(printf '%4094s' ' '; printf '"abc"\ntrue') '$x | length' ;;
@@ -53,15 +59,16 @@ call() {
     esac
 }
 for name in slurp first last second penultimate missing before_start upper lower bad_tail empty broken \
-            each none null tail raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
+            each none null tail optional_each optional_none optional_first optional_missing optional_negative optional_tail \
+            raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
     bin=$old want=0
     call "$name" > "$d/want" 2> "$d/error" || want=$?
     bin=$new got=0
     call "$name" > "$d/out" 2> "$d/err" || got=$?
     case "$name" in
-        empty|null|missing|before_start|upper|lower) [ "$want" = 1 ] ;;
-        bad|broken|tail|bad_tail|earlier|later) [ "$want" = 2 ] ;;
-        none) [ "$want" = 4 ] ;;
+        empty|null|missing|before_start|upper|lower|optional_missing) [ "$want" = 1 ] ;;
+        bad|broken|tail|bad_tail|earlier|later|optional_tail) [ "$want" = 2 ] ;;
+        none|optional_none) [ "$want" = 4 ] ;;
         *) [ "$want" = 0 ] ;;
     esac
     if [ "$got" != "$want" ] || ! cmp "$d/want" "$d/out" || ! cmp "$d/error" "$d/err"; then
@@ -103,7 +110,10 @@ unread --slurpfile 'def f: $x; f'
 unread --rawfile '$x[0]'
 unread --rawfile '$x[-1]'
 unread --rawfile '$x[]'
-unread --slurpfile '$x[]?'
+unread --rawfile '$x[]?'
+unread --rawfile '$x[0]?'
+unread --rawfile '$x[-2]?'
+unread --slurpfile '$x[]? | length'
 unread --slurpfile '$x[] | length'
 unread --slurpfile '$x[536870912]'
 unread --slurpfile '$x[-536870912]'
@@ -112,4 +122,6 @@ unread --slurpfile '$x[-2.5]'
 unread --slurpfile '$x[-(1+1)]'
 unread --slurpfile '$x[1-1]'
 unread --slurpfile '$x[0].id'
-unread --slurpfile '$x[0]?'
+unread --slurpfile '$x[536870912]?'
+unread --slurpfile '$x[-536870912]?'
+unread --slurpfile '$x[1-1]?'
