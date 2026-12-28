@@ -312,19 +312,14 @@ priv fn pipe_filter(ast: Ast, pipe: PipeArg) -> bool {
         return !pipe.raw && (ast.nodes[right.raw] is .Iterate || pipe_index(ast, right))
     }
     if pipe.raw { return false }
-    // A third step after the row selector must be length. The two
-    // lookups before it may contain at most one bounded index.
-    let length = is_length_call(ast, right)
-    if !length && !(ast.nodes[right.raw] is .Field) && !pipe_index(ast, right) { return false }
-    let rows = left
-    if ast.nodes[left.raw] is .Pipe { left: base, right: middle } && ast.nodes[base.raw] is .Pipe { left: selector, right: first } {
-        let middle_field = ast.nodes[middle.raw] is .Field
-        if !middle_field && !pipe_index(ast, middle) { return false }
+    // With or without a final length, allow up to two literal lookups
+    // after the row selector. The selector itself starts at the binding.
+    let rows = if is_length_call(ast, right) { left } else { ast.root }
+    for _ in 0..2u64 {
+        let .Pipe { left: base, right: lookup } = ast.nodes[rows.raw] else { return false }
+        if !(ast.nodes[base.raw] is .Pipe) { break }
+        if !(ast.nodes[lookup.raw] is .Field) && !pipe_index(ast, lookup) { return false }
         rows = base
-        if length && ast.nodes[selector.raw] is .Pipe {
-            if !(ast.nodes[first.raw] is .Field) && !(middle_field && pipe_index(ast, first)) { return false }
-            rows = selector
-        }
     }
     let .Pipe { left: binding, right: step } = ast.nodes[rows.raw] else { return false }
     if !(ast.nodes[binding.raw] is .Var { index: 1u64 }) { return false }

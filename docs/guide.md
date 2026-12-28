@@ -39,6 +39,8 @@ For array rows, one literal field or another bounded integer index can follow th
 
 For nested arrays, `$x[][0][-1]` reads the last element of each row's first array. `$x[0][0][1]` reads the second element of the first row's first array. In `$x[][0]?[-1]?`, each `?` suppresses type errors at its own index. Null rows and null items still produce `null`.
 
+Use `$x[0][0][-1] | length` to measure the last element of the first row's first array. A missing or null element gives `0`. In `$x[][0]?[-1]? | length`, the optional indexes skip invalid lookups, but a boolean element still causes a length error.
+
 To read a simple field from each row, use `$x[].id` or `$x[]?.id`. Null rows and missing fields produce `null`. On a string, number, boolean or array, bq keeps the earlier results, reports a type error and exits 5. A JSON parse error, even in the last row, prevents bq from printing any results.
 
 Use `$x[].id?` or `$x[]?.id?` to skip rows that would cause a type error. With `-e`, the last value printed determines the exit status, even if later rows are skipped.

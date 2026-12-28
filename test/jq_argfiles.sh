@@ -192,6 +192,15 @@ call() {
         indexed_field) printf '[{"id":1}] 42 [true] []\n' | native --slurpfile x /dev/stdin '$x[][0]?.id | length' ;;
         indexed_bool) printf '[] [{"id":false}] []\n' | native -e --slurpfile x /dev/stdin '$x[][0]?.id? | length' ;;
         indexed_tail) printf '%4096s{' '[{"id":1}] 42 ' | native -e --slurpfile x /dev/stdin '$x[][0].id | length' ;;
+        cell_lengths) printf '[[1,"é😀"]] null [] [null] [[]] [[1,null]]\n' | native -e --slurpfile x /dev/stdin '$x[][0][1] | length' ;;
+        cell_last) native -e --slurpfile x <(printf '[[false,[1,2]]]\n'; sleep .02; printf '42\n') '$x[0][0][-1] | length' ;;
+        cell_skip) native -e --slurpfile x <(printf '42 [[-2.5]] [true]\n') '$x[]?[0]?[-1]? | length' ;;
+        cell_empty) native -e --slurpfile x <(printf '[42]\n') '$x[-1]?[-1][0]? | length' ;;
+        cell_bounds) native -e --slurpfile x <(printf '[[1]]\n') '$x[][536870911][-536870911] | length' ;;
+        cell_outer) printf '[[1]] 42 []\n' | native -e --slurpfile x /dev/stdin '$x[][0][0]? | length' ;;
+        cell_inner) printf '[[1]] 42 [true] []\n' | native --slurpfile x /dev/stdin '$x[][0]?[0] | length' ;;
+        cell_bool) printf '[] [[false]] []\n' | native -e --slurpfile x /dev/stdin '$x[][0]?[-1]? | length' ;;
+        cell_tail) printf '%4096s{' '[[1]] 42 ' | native -e --slurpfile x /dev/stdin '$x[0][0][-1] | length' ;;
         raw) native --rawfile x <(printf 'a\0b\n') '$x' ;;
         length) printf '%131072s' a | native --rawfile x /dev/stdin '$x | length' ;;
         split) native --slurpfile x <(printf '%4094s' ' '; printf '"abc"\ntrue') '$x | length' ;;
@@ -233,6 +242,7 @@ for name in slurp first last second penultimate missing before_start upper lower
             nested_lengths nested_length_key nested_length_skip nested_length_empty nested_length_row nested_length_inner nested_length_bool nested_length_tail \
             array_lengths array_length_last array_length_skip array_length_empty array_length_row array_length_index array_length_bool array_length_tail \
             indexed_lengths indexed_last indexed_skip indexed_empty indexed_upper indexed_lower indexed_row indexed_field indexed_bool indexed_tail \
+            cell_lengths cell_last cell_skip cell_empty cell_bounds cell_outer cell_inner cell_bool cell_tail \
             raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
     bin=$old want=0
     call "$name" > "$d/want" 2> "$d/error" || want=$?
@@ -252,12 +262,13 @@ for name in slurp first last second penultimate missing before_start upper lower
         item_each|item_upper|item_lower) [ "$want" = 1 ] ;;
         cells_each|cells_bounds) [ "$want" = 1 ] ;;
         length_tail|length_late|field_length_tail|item_length_tail|nested_length_tail|array_length_tail) [ "$want" = 2 ] ;;
-        indexed_tail) [ "$want" = 2 ] ;;
+        indexed_tail|cell_tail) [ "$want" = 2 ] ;;
         quoted_tail|strict_tail|quoted_bad|nested_tail|files_tail|rows_tail|item_tail|cells_tail) [ "$want" = 2 ] ;;
         bad|broken|tail|bad_tail|earlier|later|optional_tail|field_tail|opt_tail|index_tail|each_tail|key_tail) [ "$want" = 2 ] ;;
         none|optional_none|opt_scalar|opt_array|index_skip|each_skip|each_empty|key_skip) [ "$want" = 4 ] ;;
         strict_empty|nested_empty|files_empty|rows_empty|item_empty|cells_empty) [ "$want" = 4 ] ;;
-        length_empty|field_length_empty|item_length_empty|nested_length_empty|array_length_empty|indexed_empty) [ "$want" = 4 ] ;;
+        length_empty|field_length_empty|item_length_empty|nested_length_empty|array_length_empty) [ "$want" = 4 ] ;;
+        indexed_empty|cell_empty) [ "$want" = 4 ] ;;
         field_number|field_array|index_error|strict_number|strict_array) [ "$want" = 5 ] ;;
         quoted_number|quoted_array|quoted_short|quoted_long) [ "$want" = 5 ] ;;
         quoted_scalar|quoted_list|quoted_29|quoted_30) [ "$want" = 5 ] ;;
@@ -269,6 +280,7 @@ for name in slurp first last second penultimate missing before_start upper lower
         nested_length_row|nested_length_inner|nested_length_bool) [ "$want" = 5 ] ;;
         array_length_row|array_length_index|array_length_bool) [ "$want" = 5 ] ;;
         indexed_row|indexed_field|indexed_bool) [ "$want" = 5 ] ;;
+        cell_outer|cell_inner|cell_bool) [ "$want" = 5 ] ;;
         *) [ "$want" = 0 ] ;;
     esac
     if [ "$got" != "$want" ] || ! cmp "$d/want" "$d/out" || ! cmp "$d/error" "$d/err"; then
@@ -317,7 +329,16 @@ unread --rawfile '$x[] | length'
 unread --rawfile '$x[0] | length'
 unread --rawfile '$x[][0] | length'
 unread --rawfile '$x[0][-1] | length'
-unread --slurpfile '$x[][0][1] | length'
+unread --rawfile '$x[][0][1] | length'
+unread --slurpfile '$x[][0][1][2] | length'
+unread --slurpfile '$x[][0][1] | length?'
+unread --slurpfile '$x[][1-1][0] | length'
+unread --slurpfile '$x[0][0][$x[1]] | length'
+unread --slurpfile '$x[][0][-1.5] | length'
+unread --slurpfile '$x[][536870912][0] | length'
+unread --slurpfile '$x[0][0][-536870912]? | length'
+unread --slurpfile '$x[][0][] | length'
+unread --slurpfile '$x[][0][1:2] | length'
 unread --slurpfile '$x[][] | length'
 unread --slurpfile '$x[][1:2] | length'
 unread --slurpfile '$x[][1-1] | length'
