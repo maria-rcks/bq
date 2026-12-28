@@ -219,8 +219,14 @@ priv fn json_file_values(data: [u8], depth_cap: u64) -> Value fails { Fault } {
 
 priv fn argument_file(opt: str, name: str, path: std.path.OsPath, cap: u64) -> Value needs { std.sys.Fs } fails { Fault } {
     let shown = path.display_safe()
-    let raw = try { std.sys.Fs.read_os(path)? } catch {
+    // Parsing a later argument or compiling the filter can still send the call to jq.
+    // Follow links such as /dev/fd/63 and leave pipes unopened for jq's only read.
+    let raw = try {
+        if !(std.sys.Fs.stat_follow_os(path)?.kind is .File) { fail io(shown, "not a regular file") }
+        std.sys.Fs.read_os(path)?
+    } catch {
         std.sys.IoError { kind, .. } => fail io("", "Bad JSON in ${opt} ${name} ${shown}: Could not open ${shown}: ${original.words_for(kind)}"),
+        _ => ?,
     }
     if opt == "--rawfile" { return .Str(jq_text(raw.view_of())) }
     try { json_file_values(strip_utf8_bom(raw.view_of()), cap)? } catch {

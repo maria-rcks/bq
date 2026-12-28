@@ -5,8 +5,6 @@
 
 `jq` for Linux, written in [Blood](https://blood-lang.org) and built on Anomaly's [`bjq`](https://github.com/anomalyco/blood): the same output and exit codes as jq 1.7.1, in less time. Calls that it isn't sure about go to the original.
 
-**Known fault:** `--slurpfile` and `--rawfile` can lose what comes from a pipe, such as `<(...)`, without a message. Read from a file until it is fixed.
-
 ## How much faster
 
 <picture>

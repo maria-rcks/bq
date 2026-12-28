@@ -13,10 +13,13 @@ Keep the original installed, and at version 1.7.1: other versions give other ans
 
 ## What it does itself
 
-Before it reads any input, bq decides whether it covers a call. If not, the process becomes the original, with the same arguments. It answers filters that are written plainly and use only what has been compared closely with jq: paths, pipes, `select`, `map`, `if`, `//`, objects and arrays, string formats, assignments to plain paths, `test`, `sub`, `gsub` and `scan` with simple patterns, and some 70 functions, with `-r`, `-j`, `-c`, `-n`, `-e`, `-a`, `-S`, `-M`, `--tab`, `--indent`, `--arg`, `--argjson`, `--slurpfile` and `--rawfile`. `jq/sure.blood` has the rules.
+bq checks the options and filter before consuming standard input. It can read regular files during these checks. If bq cannot handle the call, it runs the original with the same arguments.
+
+bq answers filters that are written plainly and use only what has been compared closely with jq: paths, pipes, `select`, `map`, `if`, `//`, objects and arrays, string formats, assignments to plain paths, `test`, `sub`, `gsub` and `scan` with simple patterns, and some 70 functions, with `-r`, `-j`, `-c`, `-n`, `-e`, `-a`, `-S`, `-M`, `--tab`, `--indent`, `--arg`, `--argjson`, `--slurpfile` and `--rawfile`. `jq/sure.blood` has the rules.
 
 These always go to the original:
 
+- `--slurpfile` and `--rawfile` when the binding reads from a pipe or any other non-regular file. This includes Bash's `<(...)` and `/dev/stdin` when stdin is a pipe. bq leaves the pipe unopened so jq gets all the data. If jq is missing, bq reports the error and exits 127.
 - several input files, a file that can't be read, and a terminal as output
 - a filter or command line with a mistake in it, so that the message is jq's own
 - `def`, `reduce`, `foreach`, `try`, `label`, `?//`, comments, dates, `input`, `halt`, and any function that isn't in the list
