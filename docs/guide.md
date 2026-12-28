@@ -27,7 +27,7 @@ To read a simple field from each row, use `$x[].id` or `$x[]?.id`. Null rows and
 
 Use `$x[].id?` or `$x[]?.id?` to skip rows that would cause a type error. With `-e`, the last value printed determines the exit status, even if later rows are skipped.
 
-For keys with punctuation or spaces, use a quoted lookup such as `$x[0]["a-b"]` or `$x[-1]["first name"]?`. Iteration over these keys requires the trailing `?`, as in `$x[]["a-b"]?`. With a pipe, bq leaves keys containing backslash escapes, computed keys and nested field lookups to jq.
+For keys with punctuation or spaces, use a quoted lookup such as `$x[0]["a-b"]` or `$x[-1]["first name"]?`. Both `$x[]["a-b"]` and `$x[]?["a-b"]` stop at the first type error and keep earlier results. Use `$x[]["a-b"]?` to skip those errors. With a pipe, bq leaves keys containing backslash escapes, computed keys and nested field lookups to jq.
 
 End JSON values with a newline when piping them to `--slurpfile`. jq 1.7.1 can omit a final number, boolean or null that ends exactly at a 4,096-byte block boundary. bq follows that behavior for pipes.
 
