@@ -47,6 +47,14 @@ call() {
         field_number) native -e --slurpfile rows <(cat "$d/data") '$rows[-2].id' ;;
         field_array) native --slurpfile rows <(printf '{} []\n') '$rows[1].id' ;;
         field_tail) printf '%4096s{' '{"id":1}' | native -e --slurpfile rows /dev/stdin '$rows[0].id' ;;
+        opt_field) native -e --slurpfile rows <(printf '{}\n'; sleep .02; printf '{"id":2}\n') '$rows[-1].id?' ;;
+        opt_false) printf '{"id":false}\n' | native -e --slurpfile rows /dev/stdin '$rows[0].id?' ;;
+        opt_null) native -e --slurpfile rows <(printf '{"id":null}\n') '$rows[0].id?' ;;
+        opt_missing) native -e --slurpfile rows <(printf '{}\n') '$rows[0].id?' ;;
+        opt_empty) native -e --slurpfile rows <(:) '$rows[-1].id?' ;;
+        opt_scalar) native -e --slurpfile rows <(printf 'false\n') '$rows[0].id?' ;;
+        opt_array) native -e --slurpfile rows <(printf '[] {}\n') '$rows[-2].id?' ;;
+        opt_tail) printf '%4096s{' 'false ' | native -e --slurpfile rows /dev/stdin '$rows[0].id?' ;;
         raw) native --rawfile x <(printf 'a\0b\n') '$x' ;;
         length) printf '%131072s' a | native --rawfile x /dev/stdin '$x | length' ;;
         split) native --slurpfile x <(printf '%4094s' ' '; printf '"abc"\ntrue') '$x | length' ;;
@@ -70,6 +78,7 @@ call() {
 for name in slurp first last second penultimate missing before_start upper lower bad_tail empty broken \
             each none null tail optional_each optional_none optional_first optional_missing optional_negative optional_tail \
             field field_last field_missing field_empty field_false field_null field_number field_array field_tail \
+            opt_field opt_false opt_null opt_missing opt_empty opt_scalar opt_array opt_tail \
             raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
     bin=$old want=0
     call "$name" > "$d/want" 2> "$d/error" || want=$?
@@ -78,8 +87,9 @@ for name in slurp first last second penultimate missing before_start upper lower
     case "$name" in
         empty|null|missing|before_start|upper|lower|optional_missing) [ "$want" = 1 ] ;;
         field_missing|field_empty|field_false|field_null) [ "$want" = 1 ] ;;
-        bad|broken|tail|bad_tail|earlier|later|optional_tail|field_tail) [ "$want" = 2 ] ;;
-        none|optional_none) [ "$want" = 4 ] ;;
+        opt_false|opt_null|opt_missing|opt_empty) [ "$want" = 1 ] ;;
+        bad|broken|tail|bad_tail|earlier|later|optional_tail|field_tail|opt_tail) [ "$want" = 2 ] ;;
+        none|optional_none|opt_scalar|opt_array) [ "$want" = 4 ] ;;
         field_number|field_array) [ "$want" = 5 ] ;;
         *) [ "$want" = 0 ] ;;
     esac
@@ -136,7 +146,12 @@ unread --slurpfile '$x[1-1]'
 unread --rawfile '$x[0].id'
 unread --slurpfile '$x[].id'
 unread --slurpfile '$x[0].id.name'
-unread --slurpfile '$x[0].id?'
+unread --rawfile '$x[0].id?'
+unread --slurpfile '$x[].id?'
+unread --slurpfile '$x[0].id?.name'
+unread --slurpfile '$x[0]?.id?'
+unread --slurpfile '$x[0]["a-b"]?'
+unread --slurpfile '$x[1-1].id?'
 unread --slurpfile '$x[-1]?.id'
 unread --slurpfile '$x[0]["a-b"]'
 unread --slurpfile '$x[1-1].id'
