@@ -25,7 +25,7 @@ An index can be followed by one simple field name. Either step can end in `?`, a
 
 To read a field from each row, use `$x[].id?` or `$x[]?.id?`. Both skip strings, numbers, booleans and arrays. Null rows and missing fields produce `null`. With `-e`, the last value printed determines the exit status, even if later rows are skipped. Without the `?` on the field, bq leaves iteration to jq.
 
-For keys with punctuation or spaces, use an optional quoted lookup such as `$x[]["a-b"]?` or `$x[0]["first name"]?`. With a pipe, bq leaves keys containing backslash escapes, computed keys and nested field lookups to jq.
+For keys with punctuation or spaces, use a quoted lookup such as `$x[0]["a-b"]` or `$x[-1]["first name"]?`. As with simple field names, iteration requires the trailing `?`, as in `$x[]["a-b"]?`. With a pipe, bq leaves keys containing backslash escapes, computed keys and nested field lookups to jq.
 
 End JSON values with a newline when piping them to `--slurpfile`. jq 1.7.1 can omit a final number, boolean or null that ends exactly at a 4,096-byte block boundary. bq follows that behavior for pipes.
 
