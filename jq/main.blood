@@ -286,13 +286,13 @@ priv fn pipe_contents(fd: std.os.Fd, raw: bool) -> Value needs { std.sys.Fs } fa
     if raw { .Str(move text) } else { list_of(move items) }
 }
 
-priv fn pipe_index(ast: Ast, step: NodeId, allow_optional: bool) -> bool {
+priv fn pipe_index(ast: Ast, step: NodeId) -> bool {
     match ast.nodes[step.raw] {
-        .Index { index, optional } => (allow_optional || !optional) && index >= 0i64 && index <= MAX_ARRAY_INDEX,
+        .Index { index, .. } => index >= 0i64 && index <= MAX_ARRAY_INDEX,
         // The parser keeps the minus sign as a negation. Check the literal
         // before negation turns it into a double and loses its spelling.
-        .DynIndex { target, key, optional } => {
-            if (!allow_optional && optional) || !(ast.nodes[target.raw] is .Identity) { return false }
+        .DynIndex { target, key, .. } => {
+            if !(ast.nodes[target.raw] is .Identity) { return false }
             let .Negate { operand } = ast.nodes[key.raw] else { return false }
             let .Literal { value: .Number { value: n } } = ast.nodes[operand.raw] else { return false }
             canon_i64_text(n.text) is .Some(magnitude) && magnitude > 0i64 && magnitude <= MAX_ARRAY_INDEX
@@ -309,13 +309,13 @@ priv fn pipe_filter(ast: Ast, pipe: PipeArg) -> bool {
     let .Pipe { left, right } = root else { return false }
     if ast.nodes[left.raw] is .Var { index: 1u64 } {
         if is_length_call(ast, right) { return true }
-        return !pipe.raw && (ast.nodes[right.raw] is .Iterate || pipe_index(ast, right, true))
+        return !pipe.raw && (ast.nodes[right.raw] is .Iterate || pipe_index(ast, right))
     }
     // A single indexed row can yield a field or a type error, never both.
     // Leave iteration and longer paths to jq before opening the pipe.
     if pipe.raw { return false }
     let .Pipe { left: binding, right: index } = ast.nodes[left.raw] else { return false }
-    if !(ast.nodes[binding.raw] is .Var { index: 1u64 }) || !pipe_index(ast, index, false) { return false }
+    if !(ast.nodes[binding.raw] is .Var { index: 1u64 }) || !pipe_index(ast, index) { return false }
     let .Field { name, .. } = ast.nodes[right.raw] else { return false }
     if name.len == 0u64 || !is_word_start(name.byte(0)) { return false }
     for i in 1u64..name.len { if !is_word_char(name.byte(i)) { return false } }

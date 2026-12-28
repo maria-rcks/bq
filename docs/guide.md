@@ -21,7 +21,7 @@ With `-n`, one `--rawfile` or `--slurpfile` binding and no input files, bq can r
 
 With `--slurpfile`, bq also handles `$x[]` and literal integer indexes from −536,870,911 to 536,870,911, with or without a trailing `?`. `$x[1]` selects the second value and `$x[-2]` the second to last. A missing value gives `null` even with `?`.
 
-An index without `?` can be followed by one simple field name, as in `$x[0].id` or `$x[-1].user_name?`. A missing row, a null row or a missing field gives `null`. If the row is a string, number, boolean or array, `$x[0].id` reports a type error and `$x[0].id?` produces no output. With `-e`, no output gives exit status 4 and a result of `false` or `null` gives status 1.
+An index can be followed by one simple field name. Either step can end in `?`, as in `$x[0]?.id` or `$x[-1]?.user_name?`. A missing row, a null row or a missing field gives `null`. If the row is a string, number, boolean or array, `$x[0]?.id` reports a type error and `$x[0]?.id?` produces no output. With `-e`, no output gives exit status 4 and a result of `false` or `null` gives status 1.
 
 End JSON values with a newline when piping them to `--slurpfile`. jq 1.7.1 can omit a final number, boolean or null that ends exactly at a 4,096-byte block boundary. bq follows that behavior for pipes.
 
