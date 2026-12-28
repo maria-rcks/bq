@@ -21,6 +21,8 @@ priv fn covered(cfg: Cli) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Fa
     // These write messages in the middle of a run, between blocks of output.
     let program: str = filter_text(cfg)?
     if program.contains("debug") || program.contains("stderr") || !plainly_written(program) { return false }
+    // Check pipe keys before the parser turns escapes into literal characters.
+    if cfg.pipe_arg is .Some && program.contains("\\") { return false }
     // These can stop before the input ends, and the next program finds the rest.
     if reads_stdin(cfg) {
         if program.contains("input") || program.contains("halt") { return false }

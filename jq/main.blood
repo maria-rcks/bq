@@ -318,6 +318,8 @@ priv fn pipe_filter(ast: Ast, pipe: PipeArg) -> bool {
     // Iteration can encounter a type error after earlier rows have produced
     // output. Only an optional field suppresses that error on every row.
     if !pipe_index(ast, step) && !(optional && ast.nodes[step.raw] is .Iterate) { return false }
+    // Optional lookups never need to quote the literal key in a type error.
+    if optional { return true }
     if name.len == 0u64 || !is_word_start(name.byte(0)) { return false }
     for i in 1u64..name.len { if !is_word_char(name.byte(i)) { return false } }
     true
