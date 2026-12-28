@@ -23,7 +23,7 @@ With `--slurpfile`, bq also handles `$x[]` and literal integer indexes from −5
 
 Use `$x[] | length` for the length of each row or `$x[0] | length` for the first row. Strings count Unicode code points, arrays count elements and objects count keys. Numbers give their absolute value. A null or missing row gives `0`. A boolean stops the filter with exit status 5 and keeps earlier results, even with `$x[]? | length`. With `-e`, iterating an empty file exits 4.
 
-You can also measure one literal field with `$x[].id | length` or `$x[0]["a-b"] | length`. A missing or null field gives `0`. Use `$x[].id? | length` to skip rows where looking up `id` would fail. A boolean `id` still causes a length error.
+You can also use `length` after one or two literal field lookups, as in `$x[].id | length`, `$x[0]["a-b"] | length` or `$x[].user.id | length`. A missing or null field gives `0`. In `$x[].user?.id? | length`, each `?` skips rows where its field lookup would fail. A boolean `id` still causes a length error.
 
 For array rows, `$x[][0] | length` measures the first item in each row and `$x[0][-1] | length` measures the last item in the first row. Missing or null items give `0`. Use `$x[][0]? | length` to skip rows that are neither arrays nor null.
 
