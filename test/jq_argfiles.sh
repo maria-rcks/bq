@@ -115,6 +115,15 @@ call() {
         files_outer) printf '{"files":[1]} 42 {"files":[2]}\n' | native -e --slurpfile x /dev/stdin '$x[].files[0]?' ;;
         files_inner) printf '{"files":[1]} {"files":"bad"} 42\n' | native --slurpfile x /dev/stdin '$x[].files?[-1]' ;;
         files_tail) printf '%4096s{' '{"files":[1]} 42 ' | native -e --slurpfile x /dev/stdin '$x[].files[0]' ;;
+        rows_first) printf '[1,2] [] null [false]\n' | native -e --slurpfile x /dev/stdin '$x[][0]' ;;
+        rows_last) native -er --slurpfile x <(printf '["a","b"]\n'; sleep .02; printf '42\n') '$x[0][-1]' ;;
+        rows_skip) native -e --slurpfile x <(printf '1 [] null [1,2] {}\n') '$x[]?[-1]?' ;;
+        rows_empty) native -e --slurpfile x <(printf '{}\n') '$x[-1]?[0]?' ;;
+        rows_upper) native -e --slurpfile x <(printf '[1]\n') '$x[][536870911]' ;;
+        rows_lower) native -e --slurpfile x <(printf '[1]\n') '$x[0][-536870911]' ;;
+        rows_error) printf '[1] null 42 [2]\n' | native -e --slurpfile x /dev/stdin '$x[][0]' ;;
+        rows_object) native --slurpfile x <(printf '[false] {} [2]\n') '$x[]?[-1]' ;;
+        rows_tail) printf '%4096s{' '[1] 42 ' | native -e --slurpfile x /dev/stdin '$x[][0]' ;;
         raw) native --rawfile x <(printf 'a\0b\n') '$x' ;;
         length) printf '%131072s' a | native --rawfile x /dev/stdin '$x | length' ;;
         split) native --slurpfile x <(printf '%4094s' ' '; printf '"abc"\ntrue') '$x | length' ;;
@@ -147,6 +156,7 @@ for name in slurp first last second penultimate missing before_start upper lower
             quoted_each quoted_rows quoted_scalar quoted_list quoted_29 quoted_30 quoted_bad \
             nested_each nested_first nested_last nested_missing nested_skip nested_empty nested_outer nested_inner nested_tail \
             files_each files_last files_skip files_empty files_missing files_upper files_lower files_outer files_inner files_tail \
+            rows_first rows_last rows_skip rows_empty rows_upper rows_lower rows_error rows_object rows_tail \
             raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
     bin=$old want=0
     call "$name" > "$d/want" 2> "$d/error" || want=$?
@@ -162,14 +172,16 @@ for name in slurp first last second penultimate missing before_start upper lower
         quoted_missing|quoted_null|quoted_each) [ "$want" = 1 ] ;;
         nested_each|nested_missing) [ "$want" = 1 ] ;;
         files_each|files_missing|files_upper|files_lower) [ "$want" = 1 ] ;;
-        quoted_tail|strict_tail|quoted_bad|nested_tail|files_tail) [ "$want" = 2 ] ;;
+        rows_first|rows_upper|rows_lower) [ "$want" = 1 ] ;;
+        quoted_tail|strict_tail|quoted_bad|nested_tail|files_tail|rows_tail) [ "$want" = 2 ] ;;
         bad|broken|tail|bad_tail|earlier|later|optional_tail|field_tail|opt_tail|index_tail|each_tail|key_tail) [ "$want" = 2 ] ;;
         none|optional_none|opt_scalar|opt_array|index_skip|each_skip|each_empty|key_skip) [ "$want" = 4 ] ;;
-        strict_empty|nested_empty|files_empty) [ "$want" = 4 ] ;;
+        strict_empty|nested_empty|files_empty|rows_empty) [ "$want" = 4 ] ;;
         field_number|field_array|index_error|strict_number|strict_array) [ "$want" = 5 ] ;;
         quoted_number|quoted_array|quoted_short|quoted_long) [ "$want" = 5 ] ;;
         quoted_scalar|quoted_list|quoted_29|quoted_30) [ "$want" = 5 ] ;;
         nested_outer|nested_inner|files_outer|files_inner) [ "$want" = 5 ] ;;
+        rows_error|rows_object) [ "$want" = 5 ] ;;
         *) [ "$want" = 0 ] ;;
     esac
     if [ "$got" != "$want" ] || ! cmp "$d/want" "$d/out" || ! cmp "$d/error" "$d/err"; then
@@ -243,8 +255,16 @@ unread --slurpfile '$x[]["a" + "-b"]?'
 unread --slurpfile '$x[]["a\"b"]?'
 unread --slurpfile '$x[]["a\/b"]?'
 unread --rawfile '$x[0].files?[0]'
-unread --slurpfile '$x[][0]'
-unread --slurpfile '$x[0][0]'
+unread --rawfile '$x[][0]'
+unread --rawfile '$x[0][-1]'
+unread --slurpfile '$x[][]'
+unread --slurpfile '$x[][0].id'
+unread --slurpfile '$x[0][0][0]'
+unread --slurpfile '$x[][1:2]'
+unread --slurpfile '$x[][1-1]'
+unread --slurpfile '$x[0][-1.5]?'
+unread --slurpfile '$x[][536870912]'
+unread --slurpfile '$x[0][-536870912]?'
 unread --slurpfile '$x[].files[]'
 unread --slurpfile '$x[].files[0].id'
 unread --slurpfile '$x[0].user.files[0]'
