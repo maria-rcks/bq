@@ -311,12 +311,13 @@ priv fn pipe_filter(ast: Ast, pipe: PipeArg) -> bool {
         if is_length_call(ast, right) { return true }
         return !pipe.raw && (ast.nodes[right.raw] is .Iterate || pipe_index(ast, right))
     }
-    // A single indexed row can yield a field or a type error, never both.
-    // Leave iteration and longer paths to jq before opening the pipe.
     if pipe.raw { return false }
-    let .Pipe { left: binding, right: index } = ast.nodes[left.raw] else { return false }
-    if !(ast.nodes[binding.raw] is .Var { index: 1u64 }) || !pipe_index(ast, index) { return false }
-    let .Field { name, .. } = ast.nodes[right.raw] else { return false }
+    let .Pipe { left: binding, right: step } = ast.nodes[left.raw] else { return false }
+    if !(ast.nodes[binding.raw] is .Var { index: 1u64 }) { return false }
+    let .Field { name, optional } = ast.nodes[right.raw] else { return false }
+    // Iteration can encounter a type error after earlier rows have produced
+    // output. Only an optional field suppresses that error on every row.
+    if !pipe_index(ast, step) && !(optional && ast.nodes[step.raw] is .Iterate) { return false }
     if name.len == 0u64 || !is_word_start(name.byte(0)) { return false }
     for i in 1u64..name.len { if !is_word_char(name.byte(i)) { return false } }
     true

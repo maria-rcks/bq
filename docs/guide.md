@@ -23,6 +23,8 @@ With `--slurpfile`, bq also handles `$x[]` and literal integer indexes from −5
 
 An index can be followed by one simple field name. Either step can end in `?`, as in `$x[0]?.id` or `$x[-1]?.user_name?`. A missing row, a null row or a missing field gives `null`. If the row is a string, number, boolean or array, `$x[0]?.id` reports a type error and `$x[0]?.id?` produces no output. With `-e`, no output gives exit status 4 and a result of `false` or `null` gives status 1.
 
+To read a field from each row, use `$x[].id?` or `$x[]?.id?`. Both skip strings, numbers, booleans and arrays. Null rows and missing fields produce `null`. With `-e`, the last value printed determines the exit status, even if later rows are skipped. Without the `?` on the field, bq leaves iteration to jq.
+
 End JSON values with a newline when piping them to `--slurpfile`. jq 1.7.1 can omit a final number, boolean or null that ends exactly at a 4,096-byte block boundary. bq follows that behavior for pipes.
 
 These always go to the original:
