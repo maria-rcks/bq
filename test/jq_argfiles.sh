@@ -17,6 +17,10 @@ native() { BLOOD_JQ_ORIGINAL=$d/missing run "$@"; }
 call() {
     case "$1" in
         slurp) native --slurpfile x <(cat "$d/data") '$x' ;;
+        first) printf '{"id":1}\n{"id":2}\n' | native --slurpfile rows /dev/stdin '$rows[0]' ;;
+        last) native --slurpfile rows <(printf '1\n'; sleep .02; printf '2\n') '$rows[-1]' ;;
+        empty) native -e --slurpfile rows <(:) '$rows[-1]' ;;
+        broken) native --slurpfile rows <(printf '1\n{') '$rows[0]' ;;
         raw) native --rawfile x <(printf 'a\0b\n') '$x' ;;
         length) printf '%131072s' a | native --rawfile x /dev/stdin '$x | length' ;;
         split) native --slurpfile x <(printf '%4094s' ' '; printf '"abc"\ntrue') '$x | length' ;;
@@ -37,12 +41,12 @@ call() {
         ignored) native --arg x kept --rawfile x "$d/fifo" '$x' ;;
     esac
 }
-for name in slurp raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
+for name in slurp first last empty broken raw length split boundary unicode invalid both bad earlier later args stdin fifo direct regular ignored; do
     bin=$old want=0
     call "$name" > "$d/want" 2> "$d/error" || want=$?
     bin=$new got=0
     call "$name" > "$d/out" 2> "$d/err" || got=$?
-    case "$name" in bad|earlier|later) [ "$want" = 2 ] ;; *) [ "$want" = 0 ] ;; esac
+    case "$name" in empty) [ "$want" = 1 ] ;; bad|broken|earlier|later) [ "$want" = 2 ] ;; *) [ "$want" = 0 ] ;; esac
     if [ "$got" != "$want" ] || ! cmp "$d/want" "$d/out" || ! cmp "$d/error" "$d/err"; then
         echo "$name: expected exit $want, got $got" >&2
         cat "$d/err" >&2
@@ -69,11 +73,20 @@ for bin in "$old" "$new"; do
 done
 
 # A failed hand-off must leave every byte available to the caller.
-for opt in --rawfile --slurpfile; do
+unread() {
     exec 3< <(cat "$d/data")
     got=0
-    native "$opt" x /dev/fd/3 'def f: $x; f' > "$d/out" 2> "$d/err" || got=$?
+    native "$1" x /dev/fd/3 "$2" > "$d/out" 2> "$d/err" || got=$?
     [ "$got" = 127 ] && [ ! -s "$d/out" ] && grep -Fq "$d/missing" "$d/err" || exit 1
     cmp "$d/data" - <&3
     exec 3<&-
-done
+}
+unread --rawfile 'def f: $x; f'
+unread --slurpfile 'def f: $x; f'
+unread --rawfile '$x[0]'
+unread --rawfile '$x[-1]'
+unread --slurpfile '$x[1]'
+unread --slurpfile '$x[-2]'
+unread --slurpfile '$x[1-1]'
+unread --slurpfile '$x[0].id'
+unread --slurpfile '$x[0]?'
