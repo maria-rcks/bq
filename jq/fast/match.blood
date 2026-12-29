@@ -35,7 +35,10 @@ priv fn walk_trie(
         st.clean = clean
         return .Some(i + 1u64)
     }
-    let check_dup: bool = !(track is CleanTrack.Ignore) && st.dup_ok
+    let recheck = st.recheck_keys
+    let check_dup: bool = !recheck && !(track is CleanTrack.Ignore) && st.dup_ok
+    let seen0 = 0u64
+    let seen1 = 0u64
     if check_dup { dup_push_obj(mut dup, depth) }
     let has_edges: bool = node.lo < node.hi
     let len_mask: u64 = node.len_mask
@@ -82,7 +85,16 @@ priv fn walk_trie(
             .None
         }
         if key_esc { clean = false }
-        if check_dup && st.dup_ok {
+        if recheck && clean {
+            // A repeated plain key always sets the same bits in this object.
+            // Any possible duplicate rules out copying the row verbatim.
+            let hash = hash_key_bytes(data, key_start, key_end - 1u64)
+            let m0 = dup_bloom_mask(hash)
+            let m1 = dup_bloom_mask(hash >> 12u64)
+            if (seen0 & m0) == m0 && (seen1 & m1) == m1 { clean = false }
+            seen0 |= m0
+            seen1 |= m1
+        } else if check_dup && st.dup_ok {
             if key_esc || !dup_add(mut dup, depth, data, key_start, key_end - 1u64) {
                 st.dup_ok = false
                 clean = false

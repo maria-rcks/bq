@@ -12,6 +12,8 @@ priv struct WalkState {
     plain: u64,
     clean: bool,
     dup_ok: bool,
+    /// The compact writer will recheck keys if the walk cannot prove they differ.
+    recheck_keys: bool = false,
 }
 
 priv const DUP_SMALL_CAP: u64 = 32u64;

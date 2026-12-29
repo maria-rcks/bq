@@ -243,14 +243,17 @@ priv fn fast_plan_at(
 priv fn fast_plan_at_mode(
     mut out: std.bytes.Bytes, mut slots: Vec<Span>, mut dup: DupScratch, data: [u8], at: u64, plan: FastPlan, fmt: Format, style: EmitStyle, defer_clean: bool,
 ) -> StepOutcome {
-    let use_defer: bool = defer_clean && (plan.emit is EmitKind.WholeObject) && (plan.pred_root is .Some) && fmt.compact && !fmt.sorted
+    let selecting = (plan.emit is EmitKind.WholeObject) && (plan.pred_root is .Some) && fmt.compact && !fmt.sorted
+    let use_defer = defer_clean && selecting
     let track: CleanTrack = if use_defer { CleanTrack.Ignore } else { plan.clean_track }
-    let st: WalkState = WalkState { present: 0, plain: 0, clean: true, dup_ok: true }
+    let st: WalkState = WalkState { present: 0, plain: 0, clean: true, dup_ok: true, recheck_keys: selecting && !use_defer }
     let end: u64 = match fast_match_at_track(data, at, plan, track, mut slots, mut st, mut dup) {
         StepOutcome.Emitted { end, .. } => end,
         other => return other,
     }
-    if use_defer {
+    // Only selected rows need compact output. The identity writer checks
+    // duplicate keys exactly and falls back before emitting a repeated key.
+    if selecting && (use_defer || !st.clean) {
         let span_end: u64 = 0u64
         let res: StepOutcome = fast_identity_compact_at(mut out, mut dup, data, at, false, style, mut span_end)
         if res is StepOutcome.Emitted { .. } && span_end != 0u64 {

@@ -30,7 +30,35 @@ def child(w, q):
     shutil.rmtree(d); q.put((n, bad))
 if __name__ == "__main__":
     q = mp.Queue(); ps = [mp.Process(target=child, args=(w, q)) for w in range(WORKERS)]; [p.start() for p in ps]; res = [q.get() for _ in ps]; [p.join() for p in ps]; bad = [b for x in res for b in x[1]]
-    print("seed", SEED, "cases", sum(x[0] for x in res), "different", len(bad))
+    # Selected objects must keep input order and last-key-wins semantics,
+    # whether copied directly or compacted after the predicate matches.
+    picked = br'{"n":{"x":1},"id":0}' + b"\n"
+    skipped = br'{"n":{"x":-1}}' + b"\n"
+    cases = [
+        b'{"n":{"x":1,"x":0}}\n{"n":{"x":0,"x":1}}\n{"n":{"x":2},"n":{}}\n{"n":null}\n{}',
+        b'{"n":{"x":1,"\\u0078":0}}\n{"n":{"x":0},"\\u006e":{"x":1}}\n{"n":{"x":1},"id":0,"id":1}',
+        b'{"n":{"x":-0.5}}\n{"n":{"x":0.25}}\n{"n":{"x":null}}\n{"n":{"x":1},"o":{"k":1,"k":2}}',
+        b'{ "n": { "x": 2 }, "t": "a \\u00e9 \\/" }\n{"n":{"x":1},"t":"\\u0061","t":"b"}',
+        b'{"n":{"x":1},"bad":[0,]}', b'{"n":{"x":-1},"bad":', br'{"n":{"x":2},"bad":"\q"}',
+    ]
+    checks = 0
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "rows")
+        env = {"LC_ALL": "C.UTF-8", "HOME": d, "BLOOD_JQ_ORIGINAL": path + ".missing"}
+        for body in cases:
+            for start in (picked, skipped * 40):
+                data = start + body + b"\n" + picked
+                with open(path, "wb") as out:
+                    out.write(data)
+                for pipe in (False, True):
+                    args = ["jq", "-ce", "select(.n.x>0)"] + ([] if pipe else [path])
+                    a, b = (subprocess.run(args, executable=e, env=env, capture_output=True,
+                                           input=data if pipe else b"") for e in (OLD, NEW))
+                    checks += 1
+                    old, new = [(p.returncode, p.stdout, p.stderr) for p in (a, b)]
+                    if old != new:
+                        bad.append((args, "pipe" if pipe else None, len(data), old, new, body))
+    print("seed", SEED, "cases", sum(x[0] for x in res) + checks, "different", len(bad))
     for a, how, size, x, y, kept in bad[:8]:
         j = next((i for i, (p, q) in enumerate(zip(x[1], y[1])) if p != q), min(len(x[1]), len(y[1])))
         print(a, how or "file", size, "exit", x[0], y[0], "at", j, "of", len(x[1]), len(y[1]), "\n   old", x[1][max(0, j - 40):j + 60], x[2][-150:], "\n   new", y[1][max(0, j - 40):j + 60], y[2][-150:])
