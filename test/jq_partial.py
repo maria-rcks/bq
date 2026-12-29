@@ -532,6 +532,10 @@ for t in (
     # Shared prefixes and colliding key buckets, including cached misses.
     br'[{"kind":"a","score":60,"id":7,"di":3},{"kindness":"a","score":65},{"kind":"a","score":80,"di":1,"id":4,"identifier":2}]',
     br'[{"kind":"a","score":60,"name":"one"},{"kind":"a","score":90,"nameX":9,"name":"two","n":1}]',
+    # The closing quote is the eighth cached byte. Longer keys must
+    # still advance by their full length, even beyond a byte-sized count.
+    br'[{"kind":"a","score":70,"id":1,"idextra":2},{"idextra":3,"idextraX":4,"kind":"a","score":80,"id":5}]',
+    b'[' + hit + b',{"kind":"a","score":90,"' + b'id' * 129 + b'":0,"id":6}]',
     b'[' + hit + br',{"kind":"a","score":99,"id":0,"id":1}]',
     b'[' + hit + b',42]',
     b'[' + hit + b'] [' + (hit + b',') * 2048 + br'{"kind":"b","tail":[1,]}]',

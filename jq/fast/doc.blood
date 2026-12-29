@@ -43,8 +43,7 @@ priv struct ArrRunState {
 @derive(Copy)
 priv struct ProjectionKey {
     word: u64,
-    mask: u64,
-    size: u64,
+    size: u8,
     slot: Option<SlotId>,
 }
 
@@ -53,16 +52,19 @@ priv struct ProjectionKey {
 /// and including the closing quote, so a collision or a longer key cannot hit.
 @inline(always)
 @overflow(wrap)
-priv fn projection_key(data: [u8], at: u64, fp: FastPlan, mut keys: [ProjectionKey]) -> Option<ProjectionKey> {
+priv fn projection_key(data: [u8], at: u64, fp: FastPlan, mut keys: [ProjectionKey]) -> Option<(u64, Option<SlotId>)> {
     let start = at + 1u64
     let fits = data.len - start >= 8u64
     let word = if fits { std.bytes.load_u64_le(data, start) } else { 0u64 }
     let bucket = (word ^ (word >> 8u64)) & 31u64
     let cached = keys[bucket]
-    if fits && cached.size != 0u64 && (word & cached.mask) == cached.word { return .Some(cached) }
+    if fits && cached.size != 0u8 {
+        let size = cached.size.to_u64()
+        if (word << ((8u64 - size) << 3u64)) == cached.word { return .Some((start + size, cached.slot)) }
+    }
     let node = fp.nodes[0]
     let escaped = false
-    let end = skip_str_fast(data, at, mut escaped)?
+    let end = skip_str_info(data, at, mut escaped)?
     let size = end - start
     let slot: Option<SlotId> = if escaped {
         if escaped_key_matches_node(data, start, end - 1u64, fp, node) { return .None }
@@ -71,11 +73,10 @@ priv fn projection_key(data: [u8], at: u64, fp: FastPlan, mut keys: [ProjectionK
         edge.slot
     } else { .None }
     if fits && size <= 8u64 && !escaped {
-        let mask = 0xffff_ffff_ffff_ffffu64 >> ((8u64 - size) << 3u64)
-        keys[bucket] = ProjectionKey { word: word & mask, mask, size, slot }
-        return .Some(keys[bucket])
+        // Discard bytes after the quote without storing a mask per entry.
+        keys[bucket] = ProjectionKey { word: word << ((8u64 - size) << 3u64), size: size.to_u8(), slot }
     }
-    .Some(ProjectionKey { word: 0, mask: 0, size, slot })
+    .Some((end, slot))
 }
 
 /// A projection of top-level fields never copies the input object. Validate
@@ -91,8 +92,8 @@ priv fn walk_flat_projection(
     if i < n && data[i] == '}' { return .Some(i + 1u64) }
     loop {
         if i >= n || data[i] != '"' { return .None }
-        let key = projection_key(data, i, fp, mut keys)?
-        i = skip_ws_fast(data, i + 1u64 + key.size)
+        let (end, field) = projection_key(data, i, fp, mut keys)?
+        i = skip_ws_fast(data, end)
         if i >= n || data[i] != ':' { return .None }
         let start = skip_ws_fast(data, i + 1u64)
         if start >= n { return .None }
@@ -101,7 +102,7 @@ priv fn walk_flat_projection(
         i = if c == '"' { skip_str_fast(data, start, mut complex)? }
             else if complex { skip_val_iter(data, start, depth + 1u64)? }
             else { skip_scalar_fast(data, start, .Ignore, false, mut complex)? }
-        if key.slot is .Some(slot) {
+        if field is .Some(slot) {
             record_slot(mut slots, mut st, slot, start, i, !complex)
         }
         i = skip_ws_fast(data, i)
@@ -292,7 +293,7 @@ priv fn run_array_elems(
             if i >= data.len { return .None }
         }
     }
-    let keys: [ProjectionKey; 32] = [ProjectionKey { word: 0, mask: 0, size: 0, slot: .None }; 32]
+    let keys: [ProjectionKey; 32] = [ProjectionKey { word: 0, size: 0, slot: .None }; 32]
     loop {
         let st: WalkState = WalkState { present: 0u64, plain: 0u64, clean: true, dup_ok: true }
         let keep: bool = true
@@ -484,10 +485,9 @@ priv fn fast_array_at(
 priv fn skip_val_iter(data: [u8], at: u64, init_depth: u64) -> Option<u64> {
     let n: u64 = data.len
     if at >= n { return .None }
-    let c0: u8 = data[at]
     let esc: bool = false
-    if c0 == '"' { return skip_str_fast(data, at, mut esc) }
-    if c0 != '{' && c0 != '[' { return skip_scalar_fast(data, at, CleanTrack.Ignore, false, mut esc) }
+    // The first iteration also handles a standalone string or scalar.
+    // With no open containers it returns immediately after that token.
     let lo: u64 = 0u64
     let hi: u64 = 0u64
     let depth: u64 = 0u64
