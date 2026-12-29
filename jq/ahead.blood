@@ -147,7 +147,10 @@ priv fn one_a_line(fd: std.os.Fd, at: u64) -> bool needs { std.sys.Fs } {
 priv fn go_ahead(fd: std.os.Fd, size: u64, at: u64, mut c: Cursor, mut ctx: Ctx) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Fault } {
     if at + 2u64 * PART > size || !one_a_line(fd, at) { return at }
     let lanes: Vec<Lane> = []
-    let want: u64 = std.num.min(LANES, (size - at) / PART)
+    // Each lane retains its own input and output buffers between batches.
+    // Allocate only as many as the task pool can run at once.
+    let width = std.num.min(LANES, std.tasks.Tasks.width())
+    let want: u64 = std.num.min(width, (size - at) / PART)
     for _ in 0..want {
         lanes.push(Lane { from: 0u64, to: 0u64, inp: std.bytes.Bytes.with_capacity(PART + PAST + 4096u64), out: std.bytes.Bytes.with_capacity(PART / 2u64), slots: make_slots(ctx.slots.len()), dup: make_dup_scratch(), start: 0u64, end: 0u64, line: 0u64, col: 1u64, whole: false, any: false, produced: false, truthy: false })
     }

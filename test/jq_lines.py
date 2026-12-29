@@ -40,6 +40,10 @@ if __name__ == "__main__":
         b'{"n":{"x":-0.5}}\n{"n":{"x":0.25}}\n{"n":{"x":null}}\n{"n":{"x":1},"o":{"k":1,"k":2}}',
         b'{ "n": { "x": 2 }, "t": "a \\u00e9 \\/" }\n{"n":{"x":1},"t":"\\u0061","t":"b"}',
         b'{"n":{"x":1},"bad":[0,]}', b'{"n":{"x":-1},"bad":', br'{"n":{"x":2},"bad":"\q"}',
+        # Cross several 256 KiB parts with ordered rows. v690 and v2502 set
+        # the same two Bloom masks. Only the last row has a duplicate.
+        b"\n".join(b'{"n":{"x":1},"v690":%d,"v2502":2}' % i for i in range(24000))
+        + b'\n{"n":{"x":1},"v690":0,"v2502":2,"v690":3}',
     ]
     checks = 0
     with tempfile.TemporaryDirectory() as d:
