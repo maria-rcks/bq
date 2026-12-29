@@ -39,6 +39,11 @@ if __name__ == "__main__":
         b'{"n":{"x":1,"\\u0078":0}}\n{"n":{"x":0},"\\u006e":{"x":1}}\n{"n":{"x":1},"id":0,"id":1}',
         b'{"n":{"x":-0.5}}\n{"n":{"x":0.25}}\n{"n":{"x":null}}\n{"n":{"x":1},"o":{"k":1,"k":2}}',
         b'{ "n": { "x": 2 }, "t": "a \\u00e9 \\/" }\n{"n":{"x":1},"t":"\\u0061","t":"b"}',
+        # Slide escapes across block boundaries. Spaces inside strings stay,
+        # including in keys and after escaped backslashes and quotes.
+        b"\n".join(json.dumps({"n": {"x": 1}, "a b": [" " * i + '\\" a b ', " x  y "],
+                               "tail": "a\tb\nc"}).encode() for i in range(65)),
+        b'{\r\n\t"n" : {"x":1}, "z": [ 2,  3 ], "x y": " spaces " }\n{"n": {"x":1}, "k": 1, "k":2}',
         b'{"n":{"x":1},"bad":[0,]}', b'{"n":{"x":-1},"bad":', br'{"n":{"x":2},"bad":"\q"}',
         # Cross several 256 KiB parts with ordered rows. v690 and v2502 set
         # the same two Bloom masks. Only the last row has a duplicate.

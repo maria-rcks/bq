@@ -137,6 +137,29 @@ priv fn emit_field_arith(
     StepOutcome.Emitted { end, truthy: true }
 }
 
+/// The walk has validated the row, ruled out duplicate keys and checked
+/// the numbers. Only whitespace and string escapes can change on output.
+@overflow(wrap)
+priv fn push_compact_validated(mut out: std.bytes.Bytes, row: [u8]) -> bool {
+    let saved = out.len()
+    let run = 0u64
+    let i = 0u64
+    while i < row.len {
+        let c = row[i]
+        if c == '"' {
+            let .Some(end) = compact_step_str(mut out, row, i, mut run) else {
+                out.truncate(saved)
+                return false
+            }
+            i = end
+        } else if is_json_space(c) {
+            i = compact_skip_ws(mut out, row, i, mut run)
+        } else { i += 1u64 }
+    }
+    out.push_bytes(row[run..row.len])
+    true
+}
+
 @inline
 priv fn emit_fast_hit(
     mut out: std.bytes.Bytes,
@@ -155,7 +178,9 @@ priv fn emit_fast_hit(
         EmitKind.SingleField { slot } => emit_single_slot(mut out, data, slots, st, slot, style, end),
         EmitKind.WholeObject => {
             if !fmt.compact || fmt.sorted || !st.clean || !st.dup_ok { return StepOutcome.Fallback }
-            out.push_bytes(data[obj_at..end])
+            if st.spaced {
+                if !push_compact_validated(mut out, data[obj_at..end]) { return .Fallback }
+            } else { out.push_bytes(data[obj_at..end]) }
             if !(style is EmitStyle.Join) { out.push_byte('\n') }
             StepOutcome.Emitted { end, truthy: true }
         },

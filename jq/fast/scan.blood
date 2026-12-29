@@ -14,6 +14,8 @@ priv struct WalkState {
     dup_ok: bool,
     /// The compact writer will recheck keys if the walk cannot prove they differ.
     recheck_keys: bool = false,
+    /// A spaced selection will rewrite strings, so their escapes need no spelling check.
+    spaced: bool = false,
 }
 
 priv const DUP_SMALL_CAP: u64 = 32u64;
@@ -653,10 +655,12 @@ priv fn cmp_escaped_body_str(data: [u8], start: u64, end: u64, rhs: str) -> std.
 
 @inline(always)
 @overflow(wrap)
-priv fn skip_ws_track(data: [u8], at: u64, mut clean: bool) -> u64 {
+priv fn skip_ws_track(data: [u8], at: u64, mut clean: bool, mut st: WalkState) -> u64 {
     if at < data.len && data[at] > 32u8 { return at }
     let next: u64 = skip_json_space(data, at)
-    if next != at { clean = false }
+    if next != at {
+        if st.recheck_keys { st.spaced = true } else { clean = false }
+    }
     next
 }
 
@@ -738,7 +742,7 @@ priv fn skip_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut st: Wal
     if c == '"' {
         let esc: bool = false
         let r = skip_str_fast(data, at, mut esc)
-        if esc && !(track is .Track && (r is .Some(e)) && json_str_span_canonical(data, at, e)) { st.clean = false }
+        if esc && !st.spaced && !(track is .Track && (r is .Some(e)) && json_str_span_canonical(data, at, e)) { st.clean = false }
         return r
     }
     if c == '{' { return skip_object_val(data, at, depth, track, mut st, mut dup) }
@@ -753,7 +757,7 @@ priv fn skip_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut st: Wal
 priv fn skip_object_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut st: WalkState, mut dup: DupScratch) -> Option<u64> {
     if depth >= MAX_FAST_DEPTH { return .None }
     let clean: bool = st.clean
-    let i: u64 = skip_ws_track(data, at + 1u64, mut clean)
+    let i: u64 = skip_ws_track(data, at + 1u64, mut clean, mut st)
     if i >= data.len { return .None }
     if data[i] == 125u8 { st.clean = clean; return .Some(i + 1u64) }
     let check_dup: bool = !(track is CleanTrack.Ignore) && st.dup_ok
@@ -794,12 +798,12 @@ priv fn skip_object_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut 
                 }
             }
         }
-        i = skip_ws_track(data, i, mut clean)
+        i = skip_ws_track(data, i, mut clean, mut st)
         if i >= data.len || data[i] != 58u8 {
             if check_dup { dup_pop_obj(mut dup, depth) }
             return .None
         }
-        i = skip_ws_track(data, i + 1u64, mut clean)
+        i = skip_ws_track(data, i + 1u64, mut clean, mut st)
         if i >= data.len {
             if check_dup { dup_pop_obj(mut dup, depth) }
             return .None
@@ -811,7 +815,7 @@ priv fn skip_object_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut 
             else {
                 let esc: bool = false
                 let .Some(se) = skip_str_info(data, i, mut esc) else { if check_dup { dup_pop_obj(mut dup, depth) }; return .None }
-                if esc && !(track is .Track && json_str_span_canonical(data, i, se)) { clean = false }
+                if esc && !st.spaced && !(track is .Track && json_str_span_canonical(data, i, se)) { clean = false }
                 i = se
             }
         } else if vc != 123u8 && vc != 91u8 {
@@ -824,7 +828,7 @@ priv fn skip_object_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut 
             let .Some(se) = r else { if check_dup { dup_pop_obj(mut dup, depth) }; return .None }
             clean = st.clean; i = se
         }
-        i = skip_ws_track(data, i, mut clean)
+        i = skip_ws_track(data, i, mut clean, mut st)
         if i >= data.len {
             if check_dup { dup_pop_obj(mut dup, depth) }
             return .None
@@ -838,7 +842,7 @@ priv fn skip_object_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut 
             if check_dup { dup_pop_obj(mut dup, depth) }
             return .None
         }
-        i = skip_ws_track(data, i + 1u64, mut clean)
+        i = skip_ws_track(data, i + 1u64, mut clean, mut st)
         if i >= data.len {
             if check_dup { dup_pop_obj(mut dup, depth) }
             return .None
@@ -850,7 +854,7 @@ priv fn skip_object_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut 
 priv fn skip_array_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut st: WalkState, mut dup: DupScratch) -> Option<u64> {
     if depth >= MAX_FAST_DEPTH { return .None }
     let clean: bool = st.clean
-    let i: u64 = skip_ws_track(data, at + 1u64, mut clean)
+    let i: u64 = skip_ws_track(data, at + 1u64, mut clean, mut st)
     if i >= data.len { return .None }
     if data[i] == 93u8 { st.clean = clean; return .Some(i + 1u64) }
     loop {
@@ -860,7 +864,7 @@ priv fn skip_array_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut s
             else {
                 let esc: bool = false
                 let .Some(se) = skip_str_info(data, i, mut esc) else { return .None }
-                if esc && !(track is .Track && json_str_span_canonical(data, i, se)) { clean = false }
+                if esc && !st.spaced && !(track is .Track && json_str_span_canonical(data, i, se)) { clean = false }
                 i = se
             }
         } else {
@@ -869,11 +873,11 @@ priv fn skip_array_val(data: [u8], at: u64, depth: u64, track: CleanTrack, mut s
             clean = st.clean
             i = se
         }
-        i = skip_ws_track(data, i, mut clean)
+        i = skip_ws_track(data, i, mut clean, mut st)
         if i >= data.len { return .None }
         if data[i] == 93u8 { st.clean = clean; return .Some(i + 1u64) }
         if data[i] != 44u8 { return .None }
-        i = skip_ws_track(data, i + 1u64, mut clean)
+        i = skip_ws_track(data, i + 1u64, mut clean, mut st)
         if i >= data.len { return .None }
     }
 }

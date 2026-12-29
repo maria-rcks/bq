@@ -29,7 +29,7 @@ priv fn walk_trie(
     }
     let node: TrieNode = plan.nodes[node_idx.raw.to_u64()]
     let clean: bool = st.clean
-    let i: u64 = skip_ws_track(data, at + 1u64, mut clean)
+    let i: u64 = skip_ws_track(data, at + 1u64, mut clean, mut st)
     if i >= data.len { return .None }
     if data[i] == 125u8 {
         st.clean = clean
@@ -100,12 +100,12 @@ priv fn walk_trie(
                 clean = false
             }
         }
-        i = skip_ws_track(data, key_end, mut clean)
+        i = skip_ws_track(data, key_end, mut clean, mut st)
         if i >= data.len || data[i] != 58u8 {
             if check_dup { dup_pop_obj(mut dup, depth) }
             return .None
         }
-        let value_at: u64 = skip_ws_track(data, i + 1u64, mut clean)
+        let value_at: u64 = skip_ws_track(data, i + 1u64, mut clean, mut st)
         if edge is .Some(em) {
             if em.child is .Some(child) {
                 st.present = st.present & ~em.sub_mask
@@ -127,7 +127,7 @@ priv fn walk_trie(
                     if em.slot is .Some(slot) {
                         record_slot(mut slots, mut st, slot, value_at, end, false)
                     }
-                    i = skip_ws_track(data, end, mut clean)
+                    i = skip_ws_track(data, end, mut clean, mut st)
                 } else if vc == 110u8 {
                     let cur: u64 = value_at
                     match std.json.lex(data, mut cur) {
@@ -140,7 +140,7 @@ priv fn walk_trie(
                     if em.slot is .Some(slot) {
                         record_slot(mut slots, mut st, slot, value_at, cur, true)
                     }
-                    i = skip_ws_track(data, cur, mut clean)
+                    i = skip_ws_track(data, cur, mut clean, mut st)
                 } else {
                     if check_dup { dup_pop_obj(mut dup, depth) }
                     return .None
@@ -165,7 +165,7 @@ priv fn walk_trie(
                                 return .None
                             },
                         }
-                        if esc { is_plain = false; if !(track is .Track && json_str_span_canonical(data, value_at, se)) { clean = false } }
+                        if esc { is_plain = false; if !st.spaced && !(track is .Track && json_str_span_canonical(data, value_at, se)) { clean = false } }
                         se
                     }
                 } else {
@@ -184,7 +184,7 @@ priv fn walk_trie(
                 if em.slot is .Some(slot) {
                     record_slot(mut slots, mut st, slot, value_at, end, is_plain)
                 }
-                i = skip_ws_track(data, end, mut clean)
+                i = skip_ws_track(data, end, mut clean, mut st)
             }
         } else {
             if value_at >= data.len {
@@ -205,7 +205,7 @@ priv fn walk_trie(
                             return .None
                         },
                     }
-                    if esc && !(track is .Track && json_str_span_canonical(data, value_at, se)) { clean = false }
+                    if esc && !st.spaced && !(track is .Track && json_str_span_canonical(data, value_at, se)) { clean = false }
                     se
                 }
             } else if vc != 123u8 && vc != 91u8 {
@@ -233,7 +233,7 @@ priv fn walk_trie(
                 clean = st.clean
                 se
             }
-            i = skip_ws_track(data, end, mut clean)
+            i = skip_ws_track(data, end, mut clean, mut st)
         }
         if i >= data.len {
             if check_dup { dup_pop_obj(mut dup, depth) }
@@ -248,7 +248,7 @@ priv fn walk_trie(
             if check_dup { dup_pop_obj(mut dup, depth) }
             return .None
         }
-        i = skip_ws_track(data, i + 1u64, mut clean)
+        i = skip_ws_track(data, i + 1u64, mut clean, mut st)
         if i >= data.len {
             if check_dup { dup_pop_obj(mut dup, depth) }
             return .None
