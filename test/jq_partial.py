@@ -475,6 +475,11 @@ for t in (
     br'[{"kind":"a"},{"kind":"a","tail":[1,]}]',
     br'[{"kind":"a"},{"kind":"a","tail":{"bad":"\q"}}]',
     br'[{"kind":"a"},{"kind":"a"},2]',
+    br'[{"kind":"b"},{"kind":"b"},{"kind":"b"},{"kind":"a"},{"kind":"a"},{"kind":"a","k\u0069nd":"b"},{}] []',
+    b'[{"kind":"a"},{"kind":"a"},\n {"kind":"a"},\t{"kind":"a","tail":[1,]}]',
+    br'[{"kind":"a"},{"kind":"a"},{"kind":"a"},]',
+    br'[{"kind":"a"},{"kind":"a"},{"kind":"a"}{"kind":"a"}]',
+    b'[{"kind":"a"},' + b'{"kind":"a"},' * 5040 + br'{"kind":"a","kind":"b"}]',
     b'[{"kind":"a"},' + b' ' * 65512 + br'{"kind":"a","k\u0069nd":"b"},{"kind":"b"}]',
 ):
     with open(P, "wb") as data:

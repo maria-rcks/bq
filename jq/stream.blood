@@ -847,6 +847,19 @@ priv fn pump(mut c: Cursor, eof: bool, mut ctx: Ctx) needs { std.sys.Stdio, Quer
             }
             let jumped: Option<u64> = if bad_escape || (data[at] != '[' && data[at] != '{' && data[at] != '"') {
                 .None
+            } else if c.rows is .Nested && data[at] == '{' && ctx.slurp_plan is .Groups && ctx.slurp_err is .None && ctx.row_fast is .Some(plan) {
+                // Stay in the group plan across adjacent object rows. Consume a comma
+                // only with the next opening brace, so a miss can go straight to the
+                // framer at pos and every other separator stays with the array reader.
+                loop {
+                    let .Some(end) = fast_group_at(data, pos, plan, mut ctx.slots, mut ctx.dup, mut ctx.ordered) else { break Option.None }
+                    let comma = skip_ws_fast(data, end)
+                    if comma >= data.len || data[comma] != ',' { break Option.Some(end) }
+                    let next = skip_ws_fast(data, comma + 1u64)
+                    if next >= data.len || data[next] != '{' { break Option.Some(end) }
+                    document_done(mut ctx)
+                    pos = next
+                }
             } else if ctx.slurp || !(c.rows is .Outside) {
                 slurp_map_at(mut ctx, data, at)
             } else if chunk_has_del {
