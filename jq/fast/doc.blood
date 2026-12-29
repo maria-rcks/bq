@@ -40,6 +40,78 @@ priv struct ArrRunState {
     priv root_len: u64,
 }
 
+@derive(Copy)
+priv struct ProjectionKey {
+    word: u64,
+    mask: u64,
+    size: u64,
+    slot: Option<SlotId>,
+}
+
+/// Rows often repeat short keys. Cache both hits and misses for this array.
+/// The first two bytes only pick a bucket. Compare every validated byte up to
+/// and including the closing quote, so a collision or a longer key cannot hit.
+@inline(always)
+@overflow(wrap)
+priv fn projection_key(data: [u8], at: u64, fp: FastPlan, mut keys: [ProjectionKey]) -> Option<ProjectionKey> {
+    let start = at + 1u64
+    let fits = data.len - start >= 8u64
+    let word = if fits { std.bytes.load_u64_le(data, start) } else { 0u64 }
+    let bucket = (word ^ (word >> 8u64)) & 31u64
+    let cached = keys[bucket]
+    if fits && cached.size != 0u64 && (word & cached.mask) == cached.word { return .Some(cached) }
+    let node = fp.nodes[0]
+    let escaped = false
+    let end = skip_str_fast(data, at, mut escaped)?
+    let size = end - start
+    let slot: Option<SlotId> = if escaped {
+        if escaped_key_matches_node(data, start, end - 1u64, fp, node) { return .None }
+        .None
+    } else if find_trie_edge(data, start, end - 1u64, fp, node) is .Some(edge) {
+        edge.slot
+    } else { .None }
+    if fits && size <= 8u64 && !escaped {
+        let mask = 0xffff_ffff_ffff_ffffu64 >> ((8u64 - size) << 3u64)
+        keys[bucket] = ProjectionKey { word: word & mask, mask, size, slot }
+        return .Some(keys[bucket])
+    }
+    .Some(ProjectionKey { word: 0, mask: 0, size, slot })
+}
+
+/// A projection of top-level fields never copies the input object. Validate
+/// nested values without tracking their keys or compact spelling. Only the
+/// last span for each requested field matters, even for the predicate.
+@overflow(wrap)
+priv fn walk_flat_projection(
+    data: [u8], at: u64, depth: u64, fp: FastPlan, mut slots: Vec<Span>, mut st: WalkState, mut keys: [ProjectionKey],
+) -> Option<u64> {
+    let n = data.len
+    if depth >= MAX_FAST_DEPTH || at >= n || data[at] != '{' { return .None }
+    let i = skip_ws_fast(data, at + 1u64)
+    if i < n && data[i] == '}' { return .Some(i + 1u64) }
+    loop {
+        if i >= n || data[i] != '"' { return .None }
+        let key = projection_key(data, i, fp, mut keys)?
+        i = skip_ws_fast(data, i + 1u64 + key.size)
+        if i >= n || data[i] != ':' { return .None }
+        let start = skip_ws_fast(data, i + 1u64)
+        if start >= n { return .None }
+        let c = data[start]
+        let complex = c == '{' || c == '['
+        i = if c == '"' { skip_str_fast(data, start, mut complex)? }
+            else if complex { skip_val_iter(data, start, depth + 1u64)? }
+            else { skip_scalar_fast(data, start, .Ignore, false, mut complex)? }
+        if key.slot is .Some(slot) {
+            record_slot(mut slots, mut st, slot, start, i, !complex)
+        }
+        i = skip_ws_fast(data, i)
+        if i >= n { return .None }
+        if data[i] == '}' { return .Some(i + 1u64) }
+        if data[i] != ',' { return .None }
+        i = skip_ws_fast(data, i + 1u64)
+    }
+}
+
 @inline
 priv fn match_elem_at(
     data: [u8],
@@ -50,11 +122,13 @@ priv fn match_elem_at(
     mut st: WalkState,
     mut dup: DupScratch,
     mut keep: bool,
+    mut keys: [ProjectionKey],
 ) -> Option<u64> {
-    if !(fp.clean_track is CleanTrack.Ignore) { dup_reset(mut dup) }
-    let end: u64 = match walk_trie(data, at, fp, TRIE_ROOT, elem_depth, fp.clean_track, mut slots, mut st, mut dup) {
-        .Some(value) => value,
-        .None => return .None,
+    let end = if fp.nodes.len() == 1u64 && fp.emit is .Construct {
+        walk_flat_projection(data, at, elem_depth, fp, mut slots, mut st, mut keys)?
+    } else {
+        if !(fp.clean_track is CleanTrack.Ignore) { dup_reset(mut dup) }
+        walk_trie(data, at, fp, TRIE_ROOT, elem_depth, fp.clean_track, mut slots, mut st, mut dup)?
     }
     keep = match fp.pred_root {
         .Some(pr) => match eval_pred(data, fp, slots, st, pr) {
@@ -218,13 +292,14 @@ priv fn run_array_elems(
             if i >= data.len { return .None }
         }
     }
+    let keys: [ProjectionKey; 32] = [ProjectionKey { word: 0, mask: 0, size: 0, slot: .None }; 32]
     loop {
         let st: WalkState = WalkState { present: 0u64, plain: 0u64, clean: true, dup_ok: true }
         let keep: bool = true
         let end: u64 = if no_pred {
             walk_trie(data, i, fp, TRIE_ROOT, elem_depth, CleanTrack.Ignore, mut slots, mut st, mut dup)?
         } else {
-            match_elem_at(data, i, elem_depth, fp, mut slots, mut st, mut dup, mut keep)?
+            match_elem_at(data, i, elem_depth, fp, mut slots, mut st, mut dup, mut keep, mut keys)?
         }
         if keep {
             match aplan.agg {

@@ -519,9 +519,38 @@ for t in (
         if results[0] != results[1]:
             bad += 1
             print("DIFFERENT array length", args, t[-80:], *results)
+array_env = os.environ | {"HOME": P + ".home", "BLOOD_JQ_ORIGINAL": P + ".missing"}
+# Select and project the last value of each key. A bad row invalidates
+# its entire array, including earlier matches, but not a previous array.
+hit = br'{"id":7,"name":"first","kind":"a","score":51}'
+for t in (
+    br'[{"kind":"a","score":51,"kind":"b"},{"score":0,"kind":"a","score":52,"id":0,"id":2}]',
+    br'[{"k\u0069nd":"a","score":53,"name":"x","na\u006de":"y"},{"kind":"a","score":55,"sc\u006fre":0}]',
+    br'[{},{"kind":"a"},{"score":60},{"kind":"a","score":50},{"kind":"a","score":50.001}]',
+    br'[{"kind":"\u0061","score":"x","name":"a\nb"},{"kind":"a","score":false},{"kind":"a","score":[],"id":{}}]',
+    br'[{"kind":"a","score":70,"name":"\u0061","name":"b","tail":[{},{"id":3}]}]',
+    # Shared prefixes and colliding key buckets, including cached misses.
+    br'[{"kind":"a","score":60,"id":7,"di":3},{"kindness":"a","score":65},{"kind":"a","score":80,"di":1,"id":4,"identifier":2}]',
+    br'[{"kind":"a","score":60,"name":"one"},{"kind":"a","score":90,"nameX":9,"name":"two","n":1}]',
+    b'[' + hit + br',{"kind":"a","score":99,"id":0,"id":1}]',
+    b'[' + hit + b',42]',
+    b'[' + hit + b'] [' + (hit + b',') * 2048 + br'{"kind":"b","tail":[1,]}]',
+    b'[' + hit + br',{"kind":"b","unused":{"x":"\q"}}]',
+    b'[' + hit + br',{"kind":"a","score":77,}]',
+):
+    with open(P, "wb") as data:
+        data.write(t)
+    f = '.[]|select(.kind=="a" and .score>50)|{id,name}'
+    results = []
+    for b in (OLD, NEW):
+        p = subprocess.run(["jq", "-c", f, P], executable=b, capture_output=True, env=array_env)
+        results.append((p.returncode, p.stdout, p.stderr))
+    F.append(f)
+    if results[0] != results[1]:
+        bad += 1
+        print("DIFFERENT projection", t[-80:], *results)
 # Repeated group keys must use the last field value, preserve the first row
 # of each group in jq order and validate the rest of the row. Disable hand-off.
-group_env = os.environ | {"HOME": P + ".home", "BLOOD_JQ_ORIGINAL": P + ".missing"}
 for t in (
     br'[{"kind":"z","id":1},{"kind":"a"},{"kind":null},{},null,{"kind":true},{"kind":false},{"kind":2},{"kind":2.0},{"kind":[]},{"kind":{}}]',
     br'[{"kind":"z"},{"kind":"a"},{"kind":"z","kind":"a"},{"kind":"z","k\u0069nd":"a"},{"k\u0069nd":"z","kind":"a"},{"kind":"\u0061"},{"kind":"z","other":[{"kind":"a"}]}]',
@@ -542,7 +571,7 @@ for t in (
     for f in ("group_by(.kind)|map({k:.[0].kind,n:length})", "unique_by(.kind)", "group_by(.kind.x)|map(length)"):
         results = []
         for b in (OLD, NEW):
-            p = subprocess.run(["jq", "-c", f, P], executable=b, capture_output=True, env=group_env)
+            p = subprocess.run(["jq", "-c", f, P], executable=b, capture_output=True, env=array_env)
             results.append((p.returncode, p.stdout, p.stderr))
         F.append(f)
         if results[0] != results[1]:
