@@ -336,8 +336,28 @@ priv fn fast_identity_pretty_at(
         }
     }
 }
-/// Validates and streams one pretty-printed JSON document directly into
-/// `ctx.out`, flushing every `std.io.STDOUT_BUFFER_BYTES` bytes so large single documents stay O(1) extra RAM.
+/// The document has passed the UTF-8, escape and duplicate-key checks, and
+/// the identity path excludes raw DEL. Only Unicode and slash escapes can
+/// need a different spelling. Leave those for the ordinary string writer.
+@inline(always)
+@overflow(wrap)
+priv fn pretty_string_stop(doc: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 32u64 <= doc.len {
+        let chunk = std.simd.u8x32.load(doc, i)
+        let hits = ((chunk == std.simd.u8x32.splat('"')) | (chunk == std.simd.u8x32.splat('\\'))).bitmask()
+        if hits == 0u32 { i += 32u64; continue }
+        i += hits.trailing_zeros().to_u64()
+        if doc[i] == '"' || i + 1u64 >= doc.len { return i }
+        let esc = doc[i + 1u64]
+        if esc == 'u' || esc == '/' { return i }
+        i += 2u64
+    }
+    std.json.stop_at(doc, i)
+}
+
+/// Streams a chunk of a validated document. The caller handles any token
+/// that needs reformatting or does not fit in the remaining output space.
 @overflow(wrap)
 priv fn pretty_spare_chunk(
     mut w: std.bytes.SpareWriter, doc: [u8], mut i: u64, mut lo: u64, mut hi: u64, mut depth: u64, mut mode: IdMode,
@@ -349,9 +369,13 @@ priv fn pretty_spare_chunk(
                 i = skip_ws_fast(doc, i)
                 let c: u8 = doc[i]
                 if c == '"' {
-                    let stop: u64 = stop_at_32(doc, i + 1u64)
+                    let stop = pretty_string_stop(doc, i + 1u64)
                     if stop >= n || doc[stop] != '"' || stop + 1u64 - i > w.remaining() { return false }
                     w.push_bytes(doc[i..stop + 1u64]); i = stop + 1u64; mode = .After
+                } else if c == 't' || c == 'f' || c == 'n' {
+                    if c == 'f' { w.push_bytes(b"false"); i += 5u64 }
+                    else { w.push_bytes(doc[i..i + 4u64]); i += 4u64 }
+                    mode = .After
                 } else if c == '{' || c == '[' {
                     let is_obj: bool = c == '{'
                     let p: u64 = skip_ws_fast(doc, i + 1u64)
@@ -371,7 +395,7 @@ priv fn pretty_spare_chunk(
             },
             .Key => {
                 i = skip_ws_fast(doc, i)
-                let stop: u64 = stop_at_32(doc, i + 1u64)
+                let stop = pretty_string_stop(doc, i + 1u64)
                 if stop >= n || doc[stop] != '"' || stop + 3u64 - i > w.remaining() { return false }
                 w.push_bytes(doc[i..stop + 1u64]); w.push(':'); w.push(' ')
                 i = skip_ws_fast(doc, stop + 1u64) + 1u64; mode = .Value

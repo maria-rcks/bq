@@ -464,6 +464,33 @@ for text in ("{", "def f: 1", "def length: 7;"):
     open(home + "/.jq", "w").write(text); x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", "length"], executable=b, input=D.encode(), capture_output=True, env=os.environ | {"HOME": home}) for b in (OLD, NEW))); F.append(text)
     if x != y: bad += 1; print("DIFFERENT with ~/.jq", text, x, y)
 shutil.rmtree(home)
+# Exceed the one-pass pretty buffer before changing the final row. A failed
+# array must not leak a formatted prefix, even after a complete document.
+pretty_env = os.environ | {"HOME": P + ".home", "BLOOD_JQ_ORIGINAL": P + ".missing"}
+prefix = b'[' + br'{"x":[true,false,null],"y":"a\\b\n\""},' * 2200
+for tail in (
+    br'{"a\"b":"\\\"\b\f\n\r\t","slash":"\/","u":"\u0041\uD834\uDD1E"}]',
+    '{"café":"Größe","日本語":"雪"}]'.encode(),
+    br'{"a":1,"\u0061":2,"b":3,"b":4}]',
+    br'[0.0000001,1e-12,-0,1.200e+20,123456789012345678901]]',
+    b'[' * 35 + br'"abc\"def"' + b']' * 36,
+    br'{"x":[1,]}]',
+    br'{"x":"\q"}]',
+    br'{"x":"unfinished',
+    br'{"x":true}',
+):
+    t = b'{"before":1}' + b'\n' + prefix + tail
+    with open(P, "wb") as data:
+        data.write(t)
+    for args, data_in in (([P], None), ([], t)):
+        results = []
+        for b in (OLD, NEW):
+            p = subprocess.run(["jq", ".", *args], executable=b, input=data_in, capture_output=True, env=pretty_env)
+            results.append((p.returncode, p.stdout, p.stderr))
+        F.append(".")
+        if results[0] != results[1]:
+            bad += 1
+            print("DIFFERENT pretty array", args, tail[-80:], [(rc, len(out), err) for rc, out, err in results])
 # Count complete array elements only. A malformed child or a row split across
 # reads must still reach the parser with the right position and earlier results.
 count_env = os.environ | {"HOME": P + ".home", "BLOOD_JQ_ORIGINAL": P + ".missing"}
