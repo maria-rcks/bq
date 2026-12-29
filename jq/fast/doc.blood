@@ -416,53 +416,50 @@ priv fn skip_val_iter(data: [u8], at: u64, init_depth: u64) -> Option<u64> {
     let lo: u64 = 0u64
     let hi: u64 = 0u64
     let depth: u64 = 0u64
-    let mode: IdMode = .Value
+    // Keep the current container in a register. Siblings share its kind,
+    // so only look up the parent when a nested container closes.
+    let object: bool = false
     let i: u64 = at
     loop {
-        match mode {
-            .Value => {
-                i = skip_ws_fast(data, i)
-                if i >= n { return .None }
-                let c: u8 = data[i]
-                if c == '"' {
-                    i = skip_str_fast(data, i, mut esc)?; mode = .After
-                } else if c == '{' || c == '[' {
-                    if init_depth + depth >= MAX_FAST_DEPTH { return .None }
-                    let is_obj: bool = c == '{'
-                    bstack_set(mut lo, mut hi, depth, is_obj)
-                    depth += 1u64
-                    i = skip_ws_fast(data, i + 1u64)
-                    if i >= n { return .None }
-                    if data[i] == (if is_obj { '}' } else { ']' }) { i += 1u64; depth -= 1u64; mode = .After }
-                    else { mode = if is_obj { .Key } else { .Value } }
-                } else {
-                    i = skip_scalar_fast(data, i, CleanTrack.Ignore, false, mut esc)?; mode = .After
-                }
-            },
-            .Key => {
-                i = skip_ws_fast(data, i)
-                if i >= n || data[i] != '"' { return .None }
-                i = skip_ws_fast(data, skip_str_fast(data, i, mut esc)?)
-                if i >= n || data[i] != ':' { return .None }
-                i += 1u64; mode = .Value
-            },
-            .After => {
-                if depth == 0u64 { return .Some(i) }
-                i = skip_ws_fast(data, i)
-                if i >= n { return .None }
-                let is_obj: bool = bstack_is_obj(lo, hi, depth - 1u64)
-                let c: u8 = data[i]
-                if c == ',' {
-                    i += 1u64
-                    mode = if is_obj { .Key } else { .Value }
-                } else if (is_obj && c == '}') || (!is_obj && c == ']') {
-                    i += 1u64
-                    depth -= 1u64
-                } else {
-                    return .None
-                }
-            },
+        if object {
+            if data[i] != '"' { return .None }
+            i = skip_ws_fast(data, skip_str_fast(data, i, mut esc)?)
+            if i >= n || data[i] != ':' { return .None }
+            i = skip_ws_fast(data, i + 1u64)
+            if i >= n { return .None }
         }
+        let c = data[i]
+        if c == '"' {
+            i = skip_str_fast(data, i, mut esc)?
+        } else if c == '{' || c == '[' {
+            if init_depth + depth >= MAX_FAST_DEPTH { return .None }
+            i = skip_ws_fast(data, i + 1u64)
+            if i >= n { return .None }
+            if data[i] != (if c == '{' { '}' } else { ']' }) {
+                bstack_set(mut lo, mut hi, depth, object)
+                depth += 1u64
+                object = c == '{'
+                continue
+            }
+            i += 1u64
+        } else {
+            i = skip_scalar_fast(data, i, CleanTrack.Ignore, false, mut esc)?
+        }
+        // A comma requires another member, even right before a closing bracket.
+        while depth != 0u64 {
+            i = skip_ws_fast(data, i)
+            if i >= n { return .None }
+            if data[i] == ',' {
+                i = skip_ws_fast(data, i + 1u64)
+                if i >= n { return .None }
+                break
+            }
+            if data[i] != (if object { '}' } else { ']' }) { return .None }
+            i += 1u64
+            depth -= 1u64
+            object = bstack_is_obj(lo, hi, depth)
+        }
+        if depth == 0u64 { return .Some(i) }
     }
 }
 

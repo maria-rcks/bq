@@ -464,6 +464,34 @@ for text in ("{", "def f: 1", "def length: 7;"):
     open(home + "/.jq", "w").write(text); x, y = ((p.returncode, p.stdout, p.stderr) for p in (subprocess.run(["jq", "-c", "length"], executable=b, input=D.encode(), capture_output=True, env=os.environ | {"HOME": home}) for b in (OLD, NEW))); F.append(text)
     if x != y: bad += 1; print("DIFFERENT with ~/.jq", text, x, y)
 shutil.rmtree(home)
+# Count complete array elements only. A malformed child or a row split across
+# reads must still reach the parser with the right position and earlier results.
+count_env = os.environ | {"HOME": P + ".home", "BLOOD_JQ_ORIGINAL": P + ".missing"}
+for t in (
+    br'[{},[],null,true,false,-0.5e+2,{"a":1,"a":[{},{"k\u0065y":"\\\""}]}] []',
+    br'[{"a":[1,2]},{"a":{"x":"\uD834\uDD1E"}},["\n","a,b]"]]',
+    br'[] [{"a":[1,2]},{"a":{"b":[1,]}}]',
+    br'[{"a":1},{"b":"\q"}]',
+    br'[{"a":1},{"b":"\uD800"}]',
+    br'[{"a":1},{"b":[}]]',
+    br'[{"a":1},{"b":false,}]',
+    br'[{"a":1},{"b":1e+}]',
+    br'[{"a":1},{"b":[{"x":"unfinished',
+    b'[' + b'{"a":1},' * 8191 + br'{"k\u0065y":[{},true,null]}]',
+    b'[' + b'{"a":1},' * 8191 + br'{"k\u0065y":[{},true,]}]',
+    b'[' + b'{"a":[' * 65 + b'1' + b']}' * 65 + b']',
+):
+    with open(P, "wb") as data:
+        data.write(t)
+    for args, data_in in (([P], None), ([], t)):
+        results = []
+        for b in (OLD, NEW):
+            p = subprocess.run(["jq", "length", *args], executable=b, input=data_in, capture_output=True, env=count_env)
+            results.append((p.returncode, p.stdout, p.stderr))
+        F.append("length")
+        if results[0] != results[1]:
+            bad += 1
+            print("DIFFERENT array length", args, t[-80:], *results)
 # Repeated group keys must use the last field value, preserve the first row
 # of each group in jq order and validate the rest of the row. Disable hand-off.
 group_env = os.environ | {"HOME": P + ".home", "BLOOD_JQ_ORIGINAL": P + ".missing"}
