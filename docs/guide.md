@@ -21,7 +21,7 @@ There are two ways through the program, and both give the same answers.
 
 ## What still differs from jq
 
-- `cbrt`, `log10`, `tgamma`, `erf`, `erfc`, `j0`, `j1`, `y0`, `y1`, `jn` and `yn` come from the C library that bq is linked with, and can differ from glibc's in the last digit. The other functions differ in fewer than 4 of 1,000 results, also by one digit.
+- `cbrt`, `log10`, `gamma`, `lgamma`, `lgamma_r`, `tgamma`, `sinh`, `cosh`, `tanh`, `erf`, `erfc`, `j0`, `j1`, `y0`, `y1`, `jn` and `yn` come from the C library that bq is linked with, and can differ from glibc's in the last digit. The other functions differ in fewer than 4 of 1,000 results, also by one digit.
 - Where jq stops with a failed assertion, as in `-1 | strftime(1)`, bq gives an error message or an answer.
 - `--run-tests` isn't there, and `--debug-trace` prints no trace. `--debug-dump-disasm` works.
 - Regular expressions that try more than ten million ways end with jq's error, but not at exactly the same count. Some that jq gives up on get an answer, because bq sees earlier that something is missing in the text.
