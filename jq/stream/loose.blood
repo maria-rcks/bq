@@ -99,6 +99,7 @@ priv fn read_frame(
         fallback.reader.line = ln
         fallback.reader.col = start - 1
         fallback.reader.ended = false
+        fallback.reader.second = second_behind(preceding)
         fallback.reader.cap = cap
         if !idle && seen > 0 {
             let prefix = f.value(data, .Buffered { len: seen })

@@ -698,6 +698,7 @@ priv fn parse_text(text: str) -> Value fails { Fault } {
     if all_blank(text) { fail runtime("Expected JSON value (while parsing '${before_nul(text)}')") }
     let data = std.bytes.of_str(text);
     let doc = strip_utf8_bom(data.view_of());
+    if doc.len == data.len() && doc[0] == 0xefu8 { fail runtime("Malformed BOM (while parsing '${before_nul(text)}')") }
     try { decode_document(doc, MAX_DOCUMENT_DEPTH)? } catch {
         Fault { msg, .. } => fail runtime("${msg} (while parsing '${before_nul(text)}')"),
     }

@@ -38,6 +38,35 @@ priv struct JsonReader {
     priv last_ws: bool = false,
     priv ended: bool = false,
     priv abandoned: bool = false,
+    /// The second byte of the last token that had one. jq looks at it to say what a lone `n` is.
+    priv second: u8 = 0,
+}
+
+/// What `second` would be behind `data`, which holds whole values.
+priv fn second_behind(data: [u8]) -> u8 {
+    let n: u64 = data.len
+    while n > 0 {
+        let c: u8 = data[n - 1]
+        if c == '"' {
+            let from: u64 = n - 1
+            loop {
+                if from == 0 { return 0 }
+                from -= 1
+                if data[from] != '"' { continue }
+                let k: u64 = from
+                while k > 0 && data[k - 1] == '\\' { k -= 1 }
+                if (from - k) % 2 == 0 { break }
+            }
+            if n - from > 3 { return data[from + 2] }
+            n = from
+        } else if is_reader_delim(c) { n -= 1 }
+        else {
+            let from: u64 = n - 1
+            while from > 0 && !is_reader_delim(data[from - 1]) { from -= 1 }
+            return if n - from > 1 { data[from + 1] } else { 0 }
+        }
+    }
+    0
 }
 
 priv fn json_reader(mode: JsonMode, seq: bool, cap: u64) -> JsonReader {
@@ -76,7 +105,7 @@ priv fn reader_path(r: JsonReader) -> Value {
     list_of(move path)
 }
 
-priv fn json_atom(data: [u8], eof: bool) -> Value fails { Fault } {
+priv fn json_atom(data: [u8], eof: bool, second: u8) -> Value fails { Fault } {
     let text = std.text.from_utf8_lossy(data)
     if text == "true" { return .Bool(true) }
     if text == "false" { return .Bool(false) }
@@ -84,7 +113,7 @@ priv fn json_atom(data: [u8], eof: bool) -> Value fails { Fault } {
     try { loose_number(before_nul(text))? } catch {
         Fault { .. } => {
             let literal = text.len > 0 && (text.byte(0) == 't' || text.byte(0) == 'f'
-                || (text.len > 1 && text.byte(0) == 'n' && text.byte(1) == 'u'))
+                || (text.byte(0) == 'n' && (if text.len > 1 { text.byte(1) } else { second }) == 'u'))
             let msg = if literal { "Invalid literal" } else { "Invalid numeric literal" }
             fail parse_fault(if eof { msg.concat(" at EOF") } else { msg.clone() })
         },
@@ -256,12 +285,13 @@ priv fn reader_open(mut r: JsonReader, array: bool) fails { Fault } {
 }
 
 priv fn finish_atom(mut r: JsonReader, eof: bool) fails { Fault } {
-    let value = try { json_atom(r.token.view_of(), eof)? } catch {
+    let value = try { json_atom(r.token.view_of(), eof, r.second)? } catch {
         Fault { msg, .. } => fail syntax(r, msg),
     }
     if r.seq && r.mode is .Values && eof && value is .Number && r.levels.len() == 0 {
         fail syntax(r, "Potentially truncated top-level numeric value at EOF")
     }
+    r.second = if r.token.len() > 1 { r.token.byte(1) } else { 0 }
     r.token.clear()
     r.state = .Normal
     reader_scalar(mut r, move value, eof)?
@@ -285,7 +315,7 @@ priv fn reader_byte(mut r: JsonReader, c: u8) fails { Fault } {
                 let inner = if body.len > 0 { body[1..body.len] } else { body }
                 if r.state is .Escaped || inner.len > 0 {
                     let msg: str = try {
-                        let _ = json_atom(inner, false)?
+                        let _ = json_atom(inner, false, r.second)?
                         "Truncated value"
                     } catch {
                         Fault { msg: m, .. } => m,
@@ -304,7 +334,7 @@ priv fn reader_byte(mut r: JsonReader, c: u8) fails { Fault } {
         if !prev_ws && r.levels.len() != 0 { fail syntax(r, "Truncated value") }
         if r.state is .Bare {
             let is_num = try {
-                json_atom(r.token.view_of(), false)? is .Number
+                json_atom(r.token.view_of(), false, r.second)? is .Number
             } catch {
                 Fault { .. } => false,
             }
@@ -325,6 +355,7 @@ priv fn reader_byte(mut r: JsonReader, c: u8) fails { Fault } {
                     Fault { msg, .. } => fail syntax(r, msg),
                 }
                 r.state = .Normal
+                if r.token.len() > 3 { r.second = r.token.byte(2) }
                 r.token.clear()
                 reader_scalar(mut r, move v, false)?
             }
@@ -414,6 +445,7 @@ priv fn read_json(
                     if (r.pending is .None) && (ln == 0u64 || !(r.levels[ln - 1u64].phase is .Child)) {
                         let s: str = if stop == at + 1u64 { "" } else { std.bytes.to_str(data[at + 1u64..stop]) ?? "" }
                         let end: u64 = stop + 1u64
+                        if stop > at + 2u64 { r.second = data[at + 2u64] }
                         r.last_ws = false
                         if ln > 0u64 && (r.levels[ln - 1u64].slot is .Key) && end < n && data[end] == ':' {
                             r.col += end - at + 1u64
@@ -448,21 +480,25 @@ priv fn read_json(
                 if (r.pending is .None) && (ln == 0u64 || !(r.levels[ln - 1u64].phase is .Child)) {
                     if c == 't' && at + 4u64 < n && std.bytes.load_u32_le(data, at) == 0x65757274u32 && is_scalar_delim_at(ln, data[at + 4u64]) {
                         r.col += 4u64; at += 4u64; r.last_ws = false
+                        r.second = 'r'
                         reader_emit_scalar_unchecked(mut r, ln, .Bool(true))
                         continue
                     }
                     if c == 'f' && at + 5u64 < n && std.bytes.load_u32_le(data, at) == 0x736c6166u32 && data[at + 4u64] == 'e' && is_scalar_delim_at(ln, data[at + 5u64]) {
                         r.col += 5u64; at += 5u64; r.last_ws = false
+                        r.second = 'a'
                         reader_emit_scalar_unchecked(mut r, ln, .Bool(false))
                         continue
                     }
                     if c == 'n' && at + 4u64 < n && std.bytes.load_u32_le(data, at) == 0x6c6c756eu32 && is_scalar_delim_at(ln, data[at + 4u64]) {
                         r.col += 4u64; at += 4u64; r.last_ws = false
+                        r.second = 'u'
                         reader_emit_scalar_unchecked(mut r, ln, .Null)
                         continue
                     }
                     if c == '0' && at + 1u64 < n && is_scalar_delim_at(ln, data[at + 1u64]) {
                         r.col += 1u64; at += 1u64; r.last_ws = false
+                        r.second = 0
                         reader_emit_scalar_unchecked(mut r, ln, .Number { value: std.json.Number { text: "0" } })
                         continue
                     }
@@ -472,6 +508,7 @@ priv fn read_json(
                         while p < lim && data[p] >= '0' && data[p] <= '9' { p += 1u64 }
                         if p < n && is_scalar_delim_at(ln, data[p]) {
                             let txt: str = std.bytes.to_str(data[at..p]) ?? "0"
+                            r.second = if p > at + 1u64 { data[at + 1u64] } else { 0u8 }
                             r.col += p - at; at = p; r.last_ws = false
                             reader_emit_scalar_unchecked(mut r, ln, .Number { value: std.json.Number { text: move txt } })
                             continue
