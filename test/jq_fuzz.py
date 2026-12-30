@@ -358,6 +358,42 @@ try
 .a<=1
 . and""".split("\n")
 
+# Patterns, dates, inputs with a byte changed, and what their options make of them.
+def rx(r,d=0):
+    A=['a','b','c','.','\\w','\\d','\\s','\\W','\\S','\\b','\\B','^','$','\\A','\\z','\\Z','[abc]','[^a]','[a-c]','[[:alpha:]]','[^[:space:]]','\\p{L}','\\p{^Lu}','\\P{Ll}','é','ß','K','S','s','ſ','x','1','_',' ','\\n','\\t','\\x41','\\x{e9}','\\101','\\R','\\N','\\O','\\X','\\K','\\G','(?i)','(?-i)','(?x)','(?s)','(?m)','\\1','\\2','\\k<n>','\\h','[\\w-]','[]a]','[a','\\Qa.b\\E','(?#x)','\\e','\\cA','\\/','\\-','-','{','}','{1','{,2}','[[:foo:]]','\\p{Greek}','\\p{Han}','[é-ü]','(?1)','\\g<1>','\\u0041','\\y','\\Y','(?','\\','(*FAIL)','(?~ab)','[ß]','[^s]','[K-k]','#','(?~b|c)','(*MAX{2})','(*COUNT[a]{X})','(*CMP{a,<,2})','(?{x}[b])','a*b','\\w*b','(?<=a*b)','(?<!s\\b)']
+    if d>3 or r.random()<.35: return r.choice(A[:40] if r.random()<.8 else A)
+    x=r.random()
+    if x<.3: return rx(r,d+1)+rx(r,d+1)
+    if x<.4: return rx(r,d+1)+'|'+rx(r,d+1)
+    if x<.65: return '('+r.choice(['','','','?:','?:','?=','?!','?<=','?<!','?>','?<n>','?<m>','?i:','?-i:','?x:','?(1)'])+rx(r,d+1)+')'
+    return rx(r,d+1)+r.choice(['*','+','?','*?','+?','??','*+','++','?+','{2}','{1,2}','{0,}','{2,3}?','{,3}','{1}','{0}'])
+TX=['','a','abc','aabbcc','ab ab','a1_b2','éaß','straSSe','Kk\u212a','ſs','a\nb\n','A.b','aaaa','ababab','xyz','α Ω','a\tb','\r\n','日本 a','e\u0301x','👩‍👩‍👧a','a.b','c'*20,'[a]','ǅ ǆ']
+DF=list('aAbBcCdDeFgGhHIjklmMnpPrRsStTuUVwWxXyYzZ%+fEOQ')
+def bad(r):
+    s=r.choice(['{"a":[1,2,{"b":null}],"c":"x\\n\\u00e9"}','[1,2,3]','[true,false,null]','"abc\\ud83d\\ude00"','{"a":1.5e3,"b":-0.0}','1 2 3','[[[]]]','{"a":{"b":{}}}\n[1]\n','"\\u0000"','nan','[NaN,Infinity,-Infinity]','\ufeff[1]','[1]\n2\n"x"\n']).encode()
+    for _ in range(r.randint(0,3)):
+        i=r.randint(0,len(s)); x=r.random(); c=r.choice([b'{',b'}',b'[',b']',b'"',b',',b':',b'\\',b'\n',b' ',b'0',b'-',b'e',b'.',b't',b'n',b'\xff',b'\xc3',b'\x00',b'\x1e',b'\x01',b"'",b'\xef\xbb\xbf',b'\\u12',b'\\x'])
+        s=s[:i]+c+s[i:] if x<.5 else s[:i]+s[i+1:] if x<.8 else s[:i]+c+s[i+1:]
+    return s
+
+def special(r):
+    """Arguments, input and time zone of a call that asks for one of the engine's own parts."""
+    k = r.random()
+    if k < .4:
+        t = r.choice(TX) if r.random() < .6 else "".join(r.choice("aabbccé ß1_SsKk\n") for _ in range(r.randint(0, 12)))
+        return ["-c", "--arg", "r", rx(r), "--arg", "s", t, "--arg", "f", r.choice(["", "", "g", "g", "gi", "i", "x", "gx", "s", "m", "p", "gn", "gl", "l", "n", "gin", "q"]), r.choice(["[$s|match($r;$f)]", "[$s|match($r;$f)]", "$s|test($r;$f)", "[$s|splits($r;$f)]", '$s|sub($r;"<\\(.)>";$f)', "[$s|scan($r;$f)]", "$s|capture($r;$f)"])], b"null", "UTC"
+    if k < .7:
+        f = "".join(r.choice(["%" + r.choice(["", "", "", "", "-", "_", "0", "^", "#", "5", "E", "O", "10"]) + r.choice(DF), r.choice(" -:/Tx,")]) for _ in range(r.randint(1, 6)))
+        tz = r.choice(["UTC", "America/New_York", "Europe/Dublin", "Asia/Kolkata", "EST5EDT", "EST5EDT,M3.2.0,M11.1.0", "<+03>-3", "Australia/Lord_Howe", "Africa/Casablanca", "Pacific/Apia", "Nope", ""])
+        t = str(r.choice([r.randint(-3 * 10**9, 5 * 10**9), r.randint(0, 2 * 10**9), r.randint(-10**12, 10**13), 0, -1, 1720000000.5]))
+        x = r.random()
+        if x < .5: g = f"{t}|{r.choice(['gmtime', 'localtime', '.'])}|{r.choice(['strftime', 'strflocaltime'])}($f)"
+        elif x < .7: g = "[" + ",".join(str(r.randint(*z)) for z in [(-100, 10000), (-3, 15), (-5, 40), (-3, 30), (-70, 70), (-70, 70), (-1, 8), (-5, 370)]) + ']|mktime,strftime("%Y %j %U %W %V %G %g %a %b %c %s")'
+        else: g = "try ((" + t + "|gmtime|strftime($f)) as $s|$s|strptime($f)) catch ."
+        return ["-c", "--arg", "f", f, g], b"null", tz
+    o = r.choice([[], ["-c"], ["-sc"], ["-R"], ["-Rs"], ["--stream", "-c"], ["--stream-errors", "-c"], ["--seq"], ["--seq", "--stream", "-c"], ["-nc"], ["--stream", "-sc"], ["-e"], ["--tab"], ["-Sc"], ["-a"], ["-C", "-c"], ["-j"], ["-r"], ["--raw-output0"], ["--seq", "-sc"]])
+    return o + [r.choice([".", ".", ".", ".[]?", "[.,input_line_number]", "input", "[inputs]", "try input catch .", "[limit(5;repeat(try input catch .))]", "error", "fromjson?", "tojson", "input_filename"])], bad(r), "UTC"
+
 def case(r, d):
     a = []
     for o, p in (("-c", .5), ("-r", .3), ("-n", .06), ("-s", .08), ("-e", .2), ("-S", .08), ("-R", .06), ("-j", .04), ("-a", .04), ("--tab", .02), ("-M", .02), ("--unbuffered", .02), ("--raw-output0", .02), ("--stream", .02), ("--seq", .01), ("-C", .01), ("--nope", .005), ("--stream-errors", .005)):
@@ -374,8 +410,8 @@ def case(r, d):
     if r.random() < .02: a += ["--args", "p1"]; files = []
     return a + files, text(r)
 
-def run(b, a, i, d, merged):
-    env = {"PATH": "/usr/bin:/bin", "HOME": "/h", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
+def run(b, a, i, d, merged, tz="UTC"):
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/h", "LC_ALL": "C.UTF-8", "TZ": tz}
     try:
         p = subprocess.run(["jq"] + a, executable=b, input=i, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merged else subprocess.PIPE, cwd=d, env=env, timeout=5)
         return p.returncode, p.stdout, p.stderr
@@ -385,8 +421,8 @@ def run(b, a, i, d, merged):
 def child(w, q):
     r = random.Random(SEED * 1000 + w); d = tempfile.mkdtemp(prefix="jqf"); end = time.time() + SECS; n = 0; bad = []; ok = 0
     while time.time() < end and len(bad) < 40:
-        a, i = case(r, d); merged = r.random() < .3
-        x, y = run(OLD, a, i, d, merged), run(NEW, a, i, d, merged)
+        a, i, tz = (*case(r, d), "UTC") if r.random() < .6 else special(r); merged = r.random() < .3
+        x, y = run(OLD, a, i, d, merged, tz), run(NEW, a, i, d, merged, tz)
         # jq runs away (and is stopped) or crashes on some filters; those have no answer to match.
         if x is None or x[0] in ("timeout", -6, -11): continue
         n += 1; ok += x[0] == 0

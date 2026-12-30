@@ -38,4 +38,7 @@ with cf.ThreadPoolExecutor(12) as P:
             else:
                 for t,g in zip(T,R):
                     if not g: print('   REFMISS',f,t[0][:110],run(b,['-c',t[0].decode('utf8','surrogateescape')],t[1] or b'null')[:2],t[2])
-        print(f,' | '.join(row))
+        # Beside passing: the very same output, messages and exit status for every program in the file.
+        alike=[t for t in T if run(bins[0][1],['-c',t[0].decode('utf8','surrogateescape')],t[1] or b'null')!=run(bins[-1][1],['-c',t[0].decode('utf8','surrogateescape')],t[1] or b'null')]
+        for t in alike: print('   NOT ALIKE',f,t[0][:110])
+        print(f,' | '.join(row),'| not alike',len(alike))

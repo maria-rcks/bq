@@ -17,6 +17,7 @@ echo "== jq_letters.py"; python3 test/jq_letters.py /usr/bin/jq || bad=1
 echo "== jq_count.py"; python3 test/jq_count.py /usr/bin/jq "$n" || bad=1
 echo "== jq_flow.py"; python3 test/jq_flow.py /usr/bin/jq "$n" || bad=1
 echo "== jq_loops.py"; python3 test/jq_loops.py /usr/bin/jq "$n" || bad=1
+echo "== alone.sh"; bash test/alone.sh "$n" || bad=1
 echo "== on_path.sh"; bash test/on_path.sh "$d" jq || bad=1
 if command -v clang > /dev/null; then
   echo "== alloc_test.c"; clang -O2 -mavx2 -fno-builtin alloc.c mem.c test/alloc_test.c -o out/alloc_test && out/alloc_test || bad=1
