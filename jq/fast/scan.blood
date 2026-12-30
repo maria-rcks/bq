@@ -26,12 +26,18 @@ priv const DUP_END_MASK: u64 = 0x7fff_ffff_ffff_ffffu64;
 
 @inline(always)
 @overflow(wrap)
+priv fn string_stops_32(bytes: [u8], from: u64) -> u32 {
+    let x = std.simd.u8x32.load(bytes, from)
+    ((std.simd.u8x32.wrapping_sub(x, std.simd.u8x32.splat(32u8)) >= std.simd.u8x32.splat(96u8))
+        | (x == std.simd.u8x32.splat(34u8)) | (x == std.simd.u8x32.splat(92u8))).bitmask()
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn stop_at_32(bytes: [u8], from: u64) -> u64 {
     let n: u64 = bytes.len
     if n >= 32u64 && from <= n - 32u64 {
-        let x: simd<u8, 32> = std.simd.u8x32.load(bytes, from)
-        let m: u32 = ((std.simd.u8x32.wrapping_sub(x, std.simd.u8x32.splat(32u8)) >= std.simd.u8x32.splat(96u8))
-            | (x == std.simd.u8x32.splat(34u8)) | (x == std.simd.u8x32.splat(92u8))).bitmask()
+        let m = string_stops_32(bytes, from)
         if m != 0u32 { return from + m.trailing_zeros().to_u64() }
         return std.json.stop_at(bytes, from + 32u64)
     }
@@ -78,8 +84,25 @@ priv fn skip_ws_fast(data: [u8], i: u64) -> u64 {
 @inline(always)
 @overflow(wrap)
 priv fn skip_str_fast(data: [u8], at: u64, mut has_esc: bool) -> Option<u64> {
-    let stop: u64 = stop_at_32(data, at + 1u64)
-    if stop < data.len && data[stop] == '"' { return .Some(stop + 1u64) }
+    let stops = if data.len - at > 32u64 { string_stops_32(data, at + 1u64) } else { 0u32 }
+    skip_str_masked(data, at, stops, mut has_esc)
+}
+
+/// The mask starts after the opening quote. A zero mask proves nothing
+/// about the rest of the string, so let the regular validator finish it.
+@inline(always)
+@overflow(wrap)
+priv fn skip_str_masked(data: [u8], at: u64, stops: u32, mut has_esc: bool) -> Option<u64> {
+    if stops != 0u32 {
+        let stop = at + 1u64 + stops.trailing_zeros().to_u64()
+        if data[stop] == '"' { return .Some(stop + 1u64) }
+    }
+    skip_str_slow(data, at, mut has_esc)
+}
+
+// Keep the full validator out of each inlined string scan.
+@cold
+priv fn skip_str_slow(data: [u8], at: u64, mut has_esc: bool) -> Option<u64> {
     skip_str_info(data, at, mut has_esc)
 }
 

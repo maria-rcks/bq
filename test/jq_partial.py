@@ -504,6 +504,16 @@ for t in (
     br'[{"a":1},{"b":false,}]',
     br'[{"a":1},{"b":1e+}]',
     br'[{"a":1},{"b":[{"x":"unfinished',
+    # The scan of a short key may cover part or all of its string value.
+    # Whitespace and escapes before the value must not change its offset.
+    *(b'[{"k"' + sep + br'"text","z":"end"},' + b' ' * 32 + b'{}]'
+      for sep in (b':', b'\n:', b':\t', b'\t:\n', b' : ')),
+    *(b'[{"k":"' + b'x' * n + br'"},' + b' ' * 32 + b'{}]' for n in (0, 26, 27, 28)),
+    *(b'[{"' + b'k' * n + br'":"first","key":"' + b'x' * n + br'\"tail"},' + b' ' * 32 + b'{}]'
+      for n in (0, 1, 30, 31, 32, 33)),
+    *(b'[] [{"' + b'k' * n + br'\q":0},' + b' ' * 32 + b'{}]' for n in (0, 29, 30, 31, 32)),
+    b'[{"key":"a\x01b"},' + b' ' * 32 + b'{}]',
+    b'[{"key":"' + b'x' * 31 + 'é'.encode() + b'"}]',
     b'[' + b'{"a":1},' * 8191 + br'{"k\u0065y":[{},true,null]}]',
     b'[' + b'{"a":1},' * 8191 + br'{"k\u0065y":[{},true,]}]',
     b'[' + b'{"a":[' * 65 + b'1' + b']}' * 65 + b']',

@@ -496,16 +496,24 @@ priv fn skip_val_iter(data: [u8], at: u64, init_depth: u64) -> Option<u64> {
     let object: bool = false
     let i: u64 = at
     loop {
+        let key = i
+        let stops = 0u32
         if object {
             if data[i] != '"' { return .None }
-            i = skip_ws_fast(data, skip_str_fast(data, i, mut esc)?)
+            if n - i > 32u64 { stops = string_stops_32(data, i + 1u64) }
+            i = skip_ws_fast(data, skip_str_masked(data, i, stops, mut esc)?)
             if i >= n || data[i] != ':' { return .None }
             i = skip_ws_fast(data, i + 1u64)
             if i >= n { return .None }
         }
         let c = data[i]
         if c == '"' {
-            i = skip_str_fast(data, i, mut esc)?
+            // Reuse any part of the key scan that covers the string value.
+            // Both masks start one byte past their respective opening quotes.
+            let offset = i - key
+            let rest = if offset < 32u64 { stops >> offset.to_u32() } else { 0u32 }
+            i = if rest != 0u32 { skip_str_masked(data, i, rest, mut esc)? }
+                else { skip_str_fast(data, i, mut esc)? }
         } else if c == '{' || c == '[' {
             if init_depth + depth >= MAX_FAST_DEPTH { return .None }
             i = skip_ws_fast(data, i + 1u64)
