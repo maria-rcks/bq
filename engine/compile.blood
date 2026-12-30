@@ -1,0 +1,933 @@
+/// From a parsed filter to code. This follows jq's `src/compile.c` (MIT) step by step, because the order in
+/// which things are worked out, what counts as constant and what an error names all come from here.
+namespace engine
+
+pub const LOADK: u8 = 0
+pub const DUP: u8 = 1
+pub const DUPN: u8 = 2
+pub const DUP2: u8 = 3
+pub const PUSHK_UNDER: u8 = 4
+pub const POP: u8 = 5
+pub const LOADV: u8 = 6
+pub const LOADVN: u8 = 7
+pub const STOREV: u8 = 8
+pub const STORE_GLOBAL: u8 = 9
+pub const INDEX: u8 = 10
+pub const INDEX_OPT: u8 = 11
+pub const EACH: u8 = 12
+pub const EACH_OPT: u8 = 13
+pub const FORK: u8 = 14
+pub const TRY_BEGIN: u8 = 15
+pub const TRY_END: u8 = 16
+pub const JUMP: u8 = 17
+pub const JUMP_F: u8 = 18
+pub const BACKTRACK: u8 = 19
+pub const APPEND: u8 = 20
+pub const INSERT: u8 = 21
+pub const RANGE: u8 = 22
+pub const SUBEXP_BEGIN: u8 = 23
+pub const SUBEXP_END: u8 = 24
+pub const PATH_BEGIN: u8 = 25
+pub const PATH_END: u8 = 26
+pub const CALL_BUILTIN: u8 = 27
+pub const CALL_JQ: u8 = 28
+pub const RET: u8 = 29
+pub const TAIL_CALL_JQ: u8 = 30
+pub const CLOSURE_PARAM: u8 = 31
+pub const CLOSURE_REF: u8 = 32
+pub const CLOSURE_CREATE: u8 = 33
+pub const CLOSURE_CREATE_C: u8 = 34
+pub const TOP: u8 = 35
+pub const CLOSURE_PARAM_REGULAR: u8 = 36
+pub const DEPS: u8 = 37
+pub const MODULEMETA: u8 = 38
+pub const GENLABEL: u8 = 39
+pub const DESTRUCTURE_ALT: u8 = 40
+pub const STOREVN: u8 = 41
+pub const ERRORK: u8 = 42
+
+pub const OP_NAMES: [str; 43] = ["LOADK", "DUP", "DUPN", "DUP2", "PUSHK_UNDER", "POP", "LOADV", "LOADVN", "STOREV", "STORE_GLOBAL", "INDEX",
+    "INDEX_OPT", "EACH", "EACH_OPT", "FORK", "TRY_BEGIN", "TRY_END", "JUMP", "JUMP_F", "BACKTRACK", "APPEND", "INSERT", "RANGE", "SUBEXP_BEGIN",
+    "SUBEXP_END", "PATH_BEGIN", "PATH_END", "CALL_BUILTIN", "CALL_JQ", "RET", "TAIL_CALL_JQ", "CLOSURE_PARAM", "CLOSURE_REF", "CLOSURE_CREATE",
+    "CLOSURE_CREATE_C", "TOP", "CLOSURE_PARAM_REGULAR", "DEPS", "MODULEMETA", "GENLABEL", "DESTRUCTURE_ALT", "STOREVN", "ERRORK"]
+
+pub const CONSTANT: u32 = 2
+pub const VARIABLE: u32 = 4
+pub const BRANCH: u32 = 8
+pub const BINDING: u32 = 1024
+/// Calls, and what can be called.
+pub const CALL: u32 = 128
+
+pub fn op_flags(op: u8) -> u32 {
+    match op {
+        0u8 | 4u8 | 37u8 | 38u8 | 42u8 => CONSTANT,
+        6u8 | 7u8 | 8u8 | 20u8 | 22u8 | 41u8 => VARIABLE | BINDING,
+        9u8 => CONSTANT | VARIABLE | BINDING | CALL,
+        14u8 | 15u8 | 17u8 | 18u8 | 40u8 => BRANCH,
+        27u8 => BINDING,
+        28u8 | 30u8 | 31u8 | 32u8 | 33u8 | 34u8 | 36u8 => BINDING | CALL,
+        _ => 0,
+    }
+}
+
+pub fn op_len(op: u8) -> i64 {
+    match op {
+        0u8 | 4u8 | 37u8 | 38u8 | 42u8 | 14u8 | 15u8 | 17u8 | 18u8 | 40u8 | 32u8 => 2,
+        6u8 | 7u8 | 8u8 | 20u8 | 22u8 | 41u8 | 27u8 => 3,
+        9u8 | 28u8 | 30u8 => 4,
+        31u8 | 33u8 | 34u8 | 36u8 => 0,
+        _ => 1,
+    }
+}
+
+/// A run of instructions, by the first and the last one. Number 0 is none.
+@derive(Copy)
+pub struct Block { pub first: u32, pub last: u32 }
+
+pub const NOTHING: Block = Block { first: 0, last: 0 }
+
+/// A place in a program: which source, and from where to where. A start of -1 is unknown.
+@derive(Copy)
+pub struct Place { pub start: i64, pub end: i64 }
+
+pub const UNKNOWN: Place = Place { start: -1, end: -1 }
+
+@derive(Copy)
+pub struct Inst {
+    pub next: u32 = 0
+    pub prev: u32 = 0
+    pub op: u8
+    pub any_unbound: bool = false
+    pub referenced: bool = false
+    /// The number of a name.
+    pub symbol: u32 = 0
+    pub number: u32 = 0
+    pub target: u32 = 0
+    pub constant: V = NIL
+    pub place: Place = UNKNOWN
+    pub source: u32 = 0
+    pub bound_by: u32 = 0
+    pub formals: i64 = -1
+    pub actuals: i64 = -1
+    pub sub: Block = NOTHING
+    pub args: Block = NOTHING
+    /// The function this belongs to, plus one, and where it ends in its code.
+    pub owner: u32 = 0
+    pub pos: i64 = -1
+}
+
+pub struct Source { pub name: str, pub code: std.bytes.Bytes }
+
+/// A function's code, from `start` on in [[Code.words]].
+pub struct Func {
+    pub start: u64
+    pub size: u64
+    pub parent: u32
+    pub takes: u32
+    pub locals: u32
+    pub subs: Vec<u32>
+    pub name: u32
+    pub params: Vec<u32>
+    pub vars: Vec<u32>
+}
+
+pub struct Code {
+    pub insts: Vec<Inst>
+    pub names: Vec<str>
+    pub numbers: std.Map<str, u32>
+    pub sources: Vec<Source>
+    /// What is to be said about mistakes.
+    pub said: std.bytes.Bytes
+    pub words: Vec<u32>
+    pub consts: Vec<V>
+    pub funcs: Vec<Func>
+    pub env: V
+}
+
+pub fn Code.new() -> Code {
+    Code { insts: [Inst { op: TOP }], names: [""], numbers: Map.new(), sources: [], said: std.bytes.Bytes.new(), words: [], consts: [], funcs: [], env: NONE }
+}
+
+pub fn Code.name(mut c: Code, s: str) -> u32 {
+    if c.numbers.lookup(s) is .Some(n) { return n }
+    let id: u32 = c.names.len().to_u32()
+    c.names.push(s.clone())
+    c.numbers.insert(s.clone(), id)
+    id
+}
+
+pub fn Code.say(mut c: Code, msg: str) { c.said.push_str(msg); c.said.push_byte('\n') }
+
+/// Says what is wrong at a place, with the line it is on.
+pub fn Code.locate(mut c: Code, source: u32, place: Place, msg: [u8]) {
+    if place.start < 0 {
+        c.said.push_str("jq: error: "); c.said.push_bytes(msg); c.said.push_str("\n<unknown location>\n")
+        return
+    }
+    let d: [u8] = c.sources[source.to_u64()].code
+    let at: u64 = std.num.min(place.start.to_u64(), d.len)
+    let line: u64 = std.bytes.count_byte(d[0..at], '\n')
+    let from: u64 = at
+    while from > 0 && d[from - 1] != '\n' { from -= 1 }
+    let to: u64 = std.bytes.find_byte(d, from, d.len, '\n')
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(msg)
+    out.push_str(" at ${c.sources[source.to_u64()].name}, line ${line + 1}:\n")
+    out.push_bytes(d[from..to])
+    for _ in from..at { out.push_byte(' ') }
+    out.push_byte('\n')
+    c.said.push_str(utf8_of(out.view_of()))
+}
+
+@inline
+pub fn Code.op(c: Code, i: u32) -> u8 { c.insts[i.to_u64()].op }
+@inline
+pub fn Code.next(c: Code, i: u32) -> u32 { c.insts[i.to_u64()].next }
+
+pub fn Code.add(mut c: Code, i: Inst) -> Block {
+    let id: u32 = c.insts.len().to_u32()
+    c.insts.push(i)
+    Block { first: id, last: id }
+}
+
+pub fn is_single(b: Block) -> bool { b.first != 0 && b.first == b.last }
+pub fn is_noop(b: Block) -> bool { b.first == 0 && b.last == 0 }
+
+pub fn Code.join(mut c: Code, a: Block, b: Block) -> Block {
+    if b.first == 0 { return a }
+    if a.last == 0 { return b }
+    c.insts[a.last.to_u64()].next = b.first
+    c.insts[b.first.to_u64()].prev = a.last
+    Block { first: a.first, last: b.last }
+}
+
+pub fn Code.all(mut c: Code, parts: [Block]) -> Block {
+    let r: Block = NOTHING
+    for p in parts { r = c.join(r, p) }
+    r
+}
+
+/// Takes the first instruction off.
+pub fn Code.take(mut c: Code, mut b: Block) -> u32 {
+    let i: u32 = b.first
+    if i == 0 { return 0 }
+    let n: u32 = c.next(i)
+    if n != 0 {
+        c.insts[n.to_u64()].prev = 0
+        c.insts[i.to_u64()].next = 0
+        b.first = n
+    } else { b = NOTHING }
+    i
+}
+
+pub fn Code.take_last(mut c: Code, mut b: Block) -> u32 {
+    let i: u32 = b.last
+    if i == 0 { return 0 }
+    let p: u32 = c.insts[i.to_u64()].prev
+    if p != 0 {
+        c.insts[p.to_u64()].next = 0
+        c.insts[i.to_u64()].prev = 0
+        b.last = p
+    } else { b = NOTHING }
+    i
+}
+
+@inline
+priv fn one(i: u32) -> Block { Block { first: i, last: i } }
+
+pub fn Code.simple(mut c: Code, op: u8) -> Block { c.add(Inst { op }) }
+pub fn Code.constant(mut c: Code, v: V) -> Block { c.add(Inst { op: LOADK, constant: v }) }
+
+pub fn Code.is_const(c: Code, b: Block) -> bool { is_single(b) && (c.op(b.first) == LOADK || c.op(b.first) == PUSHK_UNDER) }
+pub fn Code.const_of(c: Code, b: Block) -> V { c.insts[b.first.to_u64()].constant }
+
+pub fn Code.branch(mut c: Code, op: u8, target: Block) -> Block { c.add(Inst { op, target: target.last }) }
+
+pub fn Code.unbound(mut c: Code, op: u8, name: u32) -> Block { c.add(Inst { op, symbol: name, any_unbound: true }) }
+
+pub fn Code.fresh(mut c: Code, op: u8, name: str) -> Block {
+    let n: u32 = c.name(name)
+    let b: Block = c.unbound(op, n)
+    c.insts[b.first.to_u64()].bound_by = b.first
+    b
+}
+
+pub fn Code.bound(mut c: Code, op: u8, binder: Block) -> Block {
+    let b: Block = c.unbound(op, c.insts[binder.first.to_u64()].symbol)
+    c.insts[b.first.to_u64()].bound_by = binder.first
+    c.insts[b.first.to_u64()].any_unbound = false
+    b
+}
+
+pub fn Code.located(mut c: Code, place: Place, source: u32, b: Block) -> Block {
+    let i: u32 = b.first
+    while i != 0 {
+        if c.insts[i.to_u64()].place.start == -1 && c.insts[i.to_u64()].place.end == -1 {
+            c.insts[i.to_u64()].place = place
+            c.insts[i.to_u64()].source = source
+        }
+        i = c.next(i)
+    }
+    b
+}
+
+// Binding: which definition a name means.
+
+/// Binds what is unbound in `body` and means `binder`. Answers how many places that were.
+pub fn Code.bind_one(mut c: Code, mut unbound: bool, binder: u32, name: u32, body: Block, flags: u32) -> u64 {
+    c.insts[binder.to_u64()].bound_by = binder
+    let takes: i64 = c.insts[binder.to_u64()].formals
+    let found: u64 = 0
+    let i: u32 = body.first
+    while i != 0 {
+        let k: u64 = i.to_u64()
+        let it: Inst = c.insts[k]
+        if !it.any_unbound { i = it.next; continue }
+        if (op_flags(it.op) & flags) == flags && it.bound_by == 0 && it.symbol == name && (it.actuals == -1 || it.actuals == takes) {
+            c.insts[k].bound_by = binder
+            it.bound_by = binder
+            found += 1
+        }
+        let open: bool = it.symbol != 0 && it.bound_by == 0
+        if it.sub.first != 0 { found += c.bind_one(mut open, binder, name, it.sub, flags) }
+        if it.args.first != 0 { found += c.bind_one(mut open, binder, name, it.args, flags) }
+        c.insts[k].any_unbound = open
+        if open { unbound = true }
+        i = it.next
+    }
+    found
+}
+
+pub fn Code.bind(mut c: Code, binder: u32, body: Block, flags: u32) -> u64 {
+    let open: bool = false
+    c.bind_one(mut open, binder, c.insts[binder.to_u64()].symbol, body, flags)
+}
+
+/// Binds the definitions of a library, under its name when it has one.
+pub fn Code.bind_library(mut c: Code, binders: Block, body: Block, lib: Option<str>) {
+    let i: u32 = binders.last
+    while i != 0 {
+        let it: Inst = c.insts[i.to_u64()]
+        let flags: u32 = if op_flags(it.op) & (VARIABLE | CONSTANT) != 0 { VARIABLE | BINDING } else { CALL | BINDING }
+        let name: u32 = it.symbol
+        if lib is .Some(l) { if !l.is_empty() { name = c.name("$l::${c.names[it.symbol.to_u64()]}") } }
+        let open: bool = false
+        let _ = c.bind_one(mut open, i, name, body, flags)
+        i = it.prev
+    }
+}
+
+/// Puts those of `binders` in front of `body` that it uses, and drops the others.
+pub fn Code.bind_referenced(mut c: Code, given: Block, given_body: Block) -> Block {
+    let binders: Block = given
+    let body: Block = given_body
+    loop {
+        let i: u32 = c.take_last(mut binders)
+        if i == 0 { return body }
+        if c.bind(i, body, CALL | BINDING) != 0 { body = c.join(one(i), body) }
+    }
+}
+
+pub fn Code.bind_self(mut c: Code, given: Block) -> Block {
+    let binders: Block = given
+    let body: Block = NOTHING
+    loop {
+        let i: u32 = c.take_last(mut binders)
+        if i == 0 { return body }
+        let _ = c.bind(i, body, CALL | BINDING)
+        body = c.join(one(i), body)
+    }
+}
+
+pub fn Code.mark(mut c: Code, body: Block) {
+    let saw_top: bool = false
+    let i: u32 = body.last
+    while i != 0 {
+        let it: Inst = c.insts[i.to_u64()]
+        if !(saw_top && it.bound_by == i && !it.referenced) {
+            if it.op == TOP { saw_top = true }
+            if it.bound_by != 0 { c.insts[it.bound_by.to_u64()].referenced = true }
+            if it.args.first != 0 { c.mark(it.args) }
+            if it.sub.first != 0 { c.mark(it.sub) }
+        }
+        i = it.prev
+    }
+}
+
+pub fn Code.drop_unreferenced(mut c: Code, body: Block) -> Block {
+    c.mark(body)
+    let rest: Block = body
+    let kept: Block = NOTHING
+    loop {
+        let i: u32 = c.take(mut rest)
+        if i == 0 { return kept }
+        if !(c.insts[i.to_u64()].bound_by == i && !c.insts[i.to_u64()].referenced) { kept = c.join(kept, one(i)) }
+    }
+}
+
+pub fn Code.take_imports(mut c: Code, mut body: Block) -> Vec<V> {
+    let out: Vec<V> = []
+    while body.first != 0 && (c.op(body.first) == MODULEMETA || c.op(body.first) == DEPS) {
+        let i: u32 = c.take(mut body)
+        if c.op(i) == DEPS { out.push(c.insts[i.to_u64()].constant) }
+    }
+    out
+}
+
+pub fn Code.has_main(c: Code, b: Block) -> bool {
+    let i: u32 = b.first
+    while i != 0 { if c.op(i) == TOP { return true }; i = c.next(i) }
+    false
+}
+
+// The parts of the language.
+
+/// A function. `body` is what it does, with its parameters bound in it.
+pub fn Code.function(mut c: Code, name: u32, formals: Block, given: Block) -> Block {
+    let body: Block = given
+    let n: i64 = 0
+    let i: u32 = formals.last
+    while i != 0 {
+        n += 1
+        c.insts[i.to_u64()].formals = 0
+        if c.op(i) == CLOSURE_PARAM_REGULAR {
+            c.insts[i.to_u64()].op = CLOSURE_PARAM
+            let sym: u32 = c.insts[i.to_u64()].symbol
+            let arg: Block = c.call(sym, NOTHING)
+            body = c.var_binding(arg, sym, body)
+        }
+        let _ = c.bind(i, body, CALL | BINDING)
+        i = c.insts[i.to_u64()].prev
+    }
+    let b: Block = c.add(Inst { op: CLOSURE_CREATE, sub: body, args: formals, symbol: name, any_unbound: true, formals: n })
+    let _ = c.bind(b.first, b, CALL | BINDING)
+    b
+}
+
+pub fn Code.lambda(mut c: Code, body: Block) -> Block { let n: u32 = c.name("@lambda"); c.function(n, NOTHING, body) }
+
+pub fn Code.call(mut c: Code, name: u32, args: Block) -> Block {
+    let n: i64 = 0
+    let i: u32 = args.first
+    while i != 0 { n += 1; i = c.next(i) }
+    c.add(Inst { op: CALL_JQ, symbol: name, any_unbound: true, args, actuals: n })
+}
+
+pub fn Code.call_str(mut c: Code, name: str, args: Block) -> Block { let n: u32 = c.name(name); c.call(n, args) }
+
+pub fn Code.call_two(mut c: Code, name: str, a: Block, b: Block) -> Block {
+    let x: Block = c.lambda(a)
+    let y: Block = c.lambda(b)
+    let args: Block = c.join(x, y)
+    c.call_str(name, args)
+}
+
+pub fn Code.subexp(mut c: Code, a: Block) -> Block {
+    if is_noop(a) { return c.simple(DUP) }
+    if is_single(a) && c.op(a.first) == LOADK { return c.add(Inst { op: PUSHK_UNDER, constant: c.const_of(a) }) }
+    let b: Block = c.simple(SUBEXP_BEGIN)
+    let e: Block = c.simple(SUBEXP_END)
+    c.all([b, a, e])
+}
+
+pub fn Code.both(mut c: Code, a: Block, b: Block) -> Block {
+    let jump: Block = c.add(Inst { op: JUMP })
+    let fork: Block = c.branch(FORK, jump)
+    let r: Block = c.all([fork, a, jump, b])
+    c.insts[jump.first.to_u64()].target = r.last
+    r
+}
+
+/// The constant that a subexpression at `i` puts on the stack, and what comes behind it.
+pub fn Code.const_part(c: Code, i: u32) -> Option<(V, u32)> {
+    if i == 0 { return .None }
+    let it: Inst = c.insts[i.to_u64()]
+    if it.op == PUSHK_UNDER { return .Some((it.constant, it.next)) }
+    if it.op != SUBEXP_BEGIN || it.next == 0 || c.op(it.next) != LOADK { return .None }
+    let e: u32 = c.next(it.next)
+    if e == 0 || c.op(e) != SUBEXP_END { return .None }
+    .Some((c.insts[it.next.to_u64()].constant, c.next(e)))
+}
+
+pub fn Code.const_object(mut c: Code, mut h: Heap, b: Block) -> Block {
+    let o: V = h.object()
+    let i: u32 = b.first
+    while i != 0 {
+        let .Some(k) = c.const_part(i) else { h.drop(o); return NOTHING }
+        let .Some(v) = c.const_part(k.1) else { h.drop(o); return NOTHING }
+        if v.1 == 0 || c.op(v.1) != INSERT || k.0.kind != STRING { h.drop(o); return NOTHING }
+        let key: V = h.keep(k.0)
+        o = h.put(o, key, h.keep(v.0))
+        i = c.next(v.1)
+    }
+    c.constant(o)
+}
+
+pub fn Code.const_array(mut c: Code, mut h: Heap, b: Block) -> Block {
+    let all_const: bool = true
+    let commas: u32 = 0
+    let a: V = h.array()
+    let i: u32 = b.first
+    while i != 0 {
+        let it: Inst = c.insts[i.to_u64()]
+        if it.op == FORK {
+            commas += 1
+            if it.target == 0 || c.op(it.target) != JUMP || a.len > 0 { h.drop(a); return NOTHING }
+        } else if all_const && it.op == LOADK {
+            if it.next != 0 && c.op(it.next) != JUMP { h.drop(a); return NOTHING }
+            a = h.append(a, h.keep(it.constant))
+        } else if it.op != JUMP || it.target == 0 || c.op(it.target) != LOADK { all_const = false }
+        i = it.next
+    }
+    if all_const && (b.last == 0 || c.op(b.last) == LOADK) && a.len == commas + 1 { return c.constant(a) }
+    h.drop(a)
+    NOTHING
+}
+
+pub fn Code.collect(mut c: Code, mut h: Heap, e: Block) -> Block {
+    let k: Block = c.const_array(mut h, e)
+    if k.first != 0 { return k }
+    let v: Block = c.fresh(STOREV, "collect")
+    let dup: Block = c.simple(DUP)
+    let empty: Block = c.constant(h.array())
+    let app: Block = c.bound(APPEND, v)
+    let back: Block = c.simple(BACKTRACK)
+    let tail: Block = c.join(app, back)
+    let fork: Block = c.branch(FORK, tail)
+    let load: Block = c.bound(LOADVN, v)
+    c.all([dup, empty, v, fork, e, tail, load])
+}
+
+/// Binds the variables of a pattern in `body`.
+pub fn Code.bind_matcher(mut c: Code, m: Block, body: Block) -> Block {
+    let i: u32 = m.first
+    while i != 0 {
+        let it: Inst = c.insts[i.to_u64()]
+        if (it.op == STOREV || it.op == STOREVN) && it.bound_by == 0 { let _ = c.bind(i, body, VARIABLE) }
+        i = it.next
+    }
+    c.join(m, body)
+}
+
+pub fn Code.unbound_vars(c: Code, b: Block, mut into: Vec<u32>) {
+    let i: u32 = b.first
+    while i != 0 {
+        let it: Inst = c.insts[i.to_u64()]
+        if it.sub.first != 0 { c.unbound_vars(it.sub, mut into) }
+        else if (it.op == STOREV || it.op == STOREVN) && it.bound_by == 0 && !into.contains(it.symbol) { into.push(it.symbol) }
+        i = it.next
+    }
+}
+
+/// Patterns joined with `?//`: each is tried until one doesn't fail, and all their variables exist in any case.
+pub fn Code.bind_alternatives(mut c: Code, given: Block, body: Block) -> Block {
+    let last: Block = given
+    let alts: Vec<u32> = []
+    while last.first != 0 && c.op(last.first) == DESTRUCTURE_ALT { alts.push(c.take(mut last)) }
+    if alts.is_empty() { return c.bind_matcher(last, body) }
+    let vars: Vec<u32> = []
+    for a in alts { c.unbound_vars(c.insts[a.to_u64()].sub, mut vars) }
+    c.unbound_vars(last, mut vars)
+    let front: Block = NOTHING
+    for v in vars {
+        let dup: Block = c.simple(DUP)
+        let nil: Block = c.constant(NIL)
+        let store: Block = c.unbound(STOREV, v)
+        front = c.all([front, dup, nil, store])
+    }
+    let mb: Block = NOTHING
+    for a in alts {
+        let jump: Block = c.branch(JUMP, last)
+        let sub: Block = c.join(c.insts[a.to_u64()].sub, jump)
+        let alt: Block = c.branch(DESTRUCTURE_ALT, sub)
+        mb = c.all([mb, alt, sub])
+    }
+    let rest: Block = c.all([mb, last, body])
+    c.bind_matcher(front, rest)
+}
+
+pub fn Code.reduce(mut c: Code, source: Block, matcher: Block, init: Block, body: Block) -> Block {
+    let v: Block = c.fresh(STOREV, "reduce")
+    let load: Block = c.bound(LOADVN, v)
+    let store: Block = c.bound(STOREV, v)
+    let step: Block = c.all([load, body, store])
+    let bound: Block = c.bind_alternatives(matcher, step)
+    let dupn: Block = c.simple(DUPN)
+    let back: Block = c.simple(BACKTRACK)
+    let lp: Block = c.all([dupn, source, bound, back])
+    let dup: Block = c.simple(DUP)
+    let fork: Block = c.branch(FORK, lp)
+    let out: Block = c.bound(LOADVN, v)
+    c.all([dup, init, v, fork, lp, out])
+}
+
+pub fn Code.foreach(mut c: Code, source: Block, matcher: Block, init: Block, update: Block, extract: Block) -> Block {
+    let output: Block = c.add(Inst { op: JUMP })
+    let v: Block = c.fresh(STOREV, "foreach")
+    let load: Block = c.bound(LOADVN, v)
+    let dup: Block = c.simple(DUP)
+    let store: Block = c.bound(STOREV, v)
+    let step: Block = c.all([load, update, dup, store, extract, output])
+    let bound: Block = c.bind_alternatives(matcher, step)
+    let dupn: Block = c.simple(DUPN)
+    let lp: Block = c.all([dupn, source, bound])
+    let first: Block = c.simple(DUP)
+    let fork: Block = c.branch(FORK, lp)
+    let back: Block = c.simple(BACKTRACK)
+    let r: Block = c.all([first, init, v, fork, lp, back])
+    c.insts[output.first.to_u64()].target = r.last
+    r
+}
+
+pub fn Code.alternative(mut c: Code, a: Block, b: Block) -> Block {
+    let found: Block = c.fresh(STOREV, "found")
+    let d1: Block = c.simple(DUP)
+    let no: Block = c.constant(NO)
+    let back: Block = c.simple(BACKTRACK)
+    let d2: Block = c.simple(DUP)
+    let load: Block = c.bound(LOADV, found)
+    let jf: Block = c.branch(JUMP_F, back)
+    let pop: Block = c.simple(POP)
+    let tail: Block = c.all([d2, load, jf, back, pop, b])
+    let if_not: Block = c.simple(BACKTRACK)
+    let d3: Block = c.simple(DUP)
+    let yes: Block = c.constant(YES)
+    let store: Block = c.bound(STOREV, found)
+    let jump: Block = c.branch(JUMP, tail)
+    let if_found: Block = c.all([d3, yes, store, jump])
+    let fork: Block = c.branch(FORK, if_not)
+    let jf2: Block = c.branch(JUMP_F, if_found)
+    c.all([d1, no, found, fork, a, jf2, if_found, if_not, tail])
+}
+
+pub fn Code.condbranch(mut c: Code, yes: Block, no: Block) -> Block {
+    let jump: Block = c.branch(JUMP, no)
+    let t: Block = c.join(yes, jump)
+    let jf: Block = c.branch(JUMP_F, t)
+    c.all([jf, t, no])
+}
+
+pub fn Code.to_bool(mut c: Code) -> Block {
+    let y: Block = c.constant(YES)
+    let n: Block = c.constant(NO)
+    c.condbranch(y, n)
+}
+
+pub fn Code.and(mut c: Code, a: Block, b: Block) -> Block {
+    let p1: Block = c.simple(POP)
+    let w: Block = c.to_bool()
+    let yes: Block = c.all([p1, b, w])
+    let p2: Block = c.simple(POP)
+    let k: Block = c.constant(NO)
+    let no: Block = c.join(p2, k)
+    let cond: Block = c.condbranch(yes, no)
+    let dup: Block = c.simple(DUP)
+    c.all([dup, a, cond])
+}
+
+pub fn Code.or(mut c: Code, a: Block, b: Block) -> Block {
+    let p1: Block = c.simple(POP)
+    let k: Block = c.constant(YES)
+    let yes: Block = c.join(p1, k)
+    let p2: Block = c.simple(POP)
+    let w: Block = c.to_bool()
+    let no: Block = c.all([p2, b, w])
+    let cond: Block = c.condbranch(yes, no)
+    let dup: Block = c.simple(DUP)
+    c.all([dup, a, cond])
+}
+
+pub fn Code.destructure_alt(mut c: Code, m: Block) -> Block {
+    let i: u32 = m.first
+    while i != 0 {
+        if c.op(i) == STOREV { c.insts[i.to_u64()].op = STOREVN }
+        i = c.next(i)
+    }
+    c.add(Inst { op: DESTRUCTURE_ALT, sub: m })
+}
+
+pub fn Code.var_binding(mut c: Code, v: Block, name: u32, body: Block) -> Block {
+    let store: Block = c.unbound(STOREV, name)
+    c.destructure(v, store, body)
+}
+
+pub fn Code.array_matcher(mut c: Code, left: Block, curr: Block) -> Block {
+    let index: f64 = 0.0
+    if !is_noop(left) {
+        let i: u32 = c.next(left.first)
+        if c.op(i) != PUSHK_UNDER { i = c.next(i) }
+        index = std.f64.from_bits(c.insts[i.to_u64()].constant.bits) + 1.0
+    }
+    let dup: Block = c.simple(DUP)
+    let k: Block = c.constant(num(index))
+    let key: Block = c.subexp(k)
+    let idx: Block = c.simple(INDEX)
+    c.all([dup, key, idx, curr, left])
+}
+
+pub fn Code.object_matcher(mut c: Code, name: Block, curr: Block) -> Block {
+    let dup: Block = c.simple(DUP)
+    let key: Block = c.subexp(name)
+    let idx: Block = c.simple(INDEX)
+    c.all([dup, key, idx, curr])
+}
+
+pub fn Code.destructure(mut c: Code, given: Block, matchers: Block, given_body: Block) -> Block {
+    let v: Block = given
+    let body: Block = given_body
+    let top: Block = NOTHING
+    if body.first != 0 && c.op(body.first) == TOP { top = one(c.take(mut body)) }
+    let dup: Block = c.simple(DUP)
+    if matchers.first != 0 && c.op(matchers.first) == DESTRUCTURE_ALT { v = c.join(v, dup) } else { top = c.join(top, dup) }
+    let sub: Block = c.subexp(v)
+    let pop: Block = c.simple(POP)
+    let rest: Block = c.bind_alternatives(matchers, body)
+    c.all([top, sub, pop, rest])
+}
+
+pub fn Code.cond(mut c: Code, cond: Block, yes: Block, no: Block) -> Block {
+    let dup: Block = c.simple(DUP)
+    let sub: Block = c.subexp(cond)
+    let pop: Block = c.simple(POP)
+    let p1: Block = c.simple(POP)
+    let t: Block = c.join(p1, yes)
+    let p2: Block = c.simple(POP)
+    let f: Block = c.join(p2, no)
+    let both: Block = c.condbranch(t, f)
+    c.all([dup, sub, pop, both])
+}
+
+pub fn Code.try_of(mut c: Code, e: Block, given: Block) -> Block {
+    let handler: Block = given
+    if is_noop(handler) {
+        let dup: Block = c.simple(DUP)
+        let pop: Block = c.simple(POP)
+        handler = c.join(dup, pop)
+    }
+    let jump: Block = c.branch(JUMP, handler)
+    let begin: Block = c.branch(TRY_BEGIN, jump)
+    let end: Block = c.simple(TRY_END)
+    c.all([begin, e, end, jump, handler])
+}
+
+pub fn Code.label(mut c: Code, name: u32, e: Block) -> Block {
+    let load: Block = c.unbound(LOADV, name)
+    let same: Block = c.call_two("_equal", NOTHING, load)
+    let back: Block = c.simple(BACKTRACK)
+    let again: Block = c.call_str("error", NOTHING)
+    let handler: Block = c.cond(same, back, again)
+    let tried: Block = c.try_of(e, handler)
+    let pop: Block = c.simple(POP)
+    let body: Block = c.join(pop, tried)
+    let dup: Block = c.simple(DUP)
+    let gen: Block = c.simple(GENLABEL)
+    let store: Block = c.unbound(STOREV, name)
+    let _ = c.bind(store.first, body, VARIABLE | BINDING)
+    c.all([dup, gen, store, body])
+}
+
+// Generating code.
+
+/// Turns calls into what puts their arguments in place, and says which names mean nothing.
+pub fn Code.expand(mut c: Code, mut h: Heap, mut b: Block, args: V, env: [(V, V)]) -> u64 {
+    let errors: u64 = 0
+    let ret: Block = NOTHING
+    loop {
+        let i: u32 = c.take(mut b)
+        if i == 0 { break }
+        let k: u64 = i.to_u64()
+        let it: Inst = c.insts[k]
+        if op_flags(it.op) & BINDING != 0 && it.bound_by == 0 {
+            let name: str = c.names[it.symbol.to_u64()].clone()
+            if it.op == LOADV && name == "ENV" {
+                if c.env.kind == INVALID { c.env = env_object(mut h, env) }
+                c.insts[k].op = LOADK
+                c.insts[k].constant = c.env
+            } else if it.op == LOADV && h.look_str(args, name).kind != INVALID {
+                c.insts[k].op = LOADK
+                c.insts[k].constant = h.look_str(args, name)
+            } else {
+                let msg: str = if it.op == LOADV { "jq: error: $$$name is not defined" } else { "jq: error: $name/${it.actuals} is not defined" }
+                c.locate(it.source, it.place, msg)
+                errors += 1
+                ret = c.join(ret, one(i))
+                continue
+            }
+        }
+        let prelude: Block = NOTHING
+        if it.op == CALL_JQ {
+            let n: u32 = 0
+            let list: Block = it.args
+            if c.op(it.bound_by) == CLOSURE_CREATE_C {
+                loop {
+                    let a: u32 = c.take(mut list)
+                    if a == 0 { break }
+                    let body: Block = c.insts[a.to_u64()].sub
+                    errors += c.expand(mut h, mut body, args, env)
+                    let sub: Block = c.subexp(body)
+                    prelude = c.join(sub, prelude)
+                    n += 1
+                }
+                c.insts[k].op = CALL_BUILTIN
+                c.insts[k].number = n + 1
+                c.insts[k].args = NOTHING
+            } else {
+                let refs: Block = NOTHING
+                loop {
+                    let a: u32 = c.take(mut list)
+                    if a == 0 { break }
+                    if c.op(a) == CLOSURE_REF { refs = c.join(refs, one(a)) } else {
+                        prelude = c.join(prelude, one(a))
+                        let r: Block = c.bound(CLOSURE_REF, one(a))
+                        refs = c.join(refs, r)
+                    }
+                    n += 1
+                }
+                c.insts[k].number = n
+                c.insts[k].args = refs
+            }
+        }
+        ret = c.all([ret, prelude, one(i)])
+    }
+    b = ret
+    errors
+}
+
+pub fn env_object(mut h: Heap, env: [(V, V)]) -> V {
+    let o: V = h.object()
+    for (k, v) in env {
+        let key: V = h.keep(k)
+        // Without a `=` a variable has no value, and takes one of the same name away.
+        if v.kind == INVALID { o = h.take_out(o, key) } else { o = h.put(o, key, h.keep(v)) }
+    }
+    o
+}
+
+/// How many functions out `target` was compiled, seen from `f`.
+pub fn Code.level(c: Code, f: u32, target: u32) -> u32 {
+    let owner: u32 = c.insts[target.to_u64()].owner - 1
+    let at: u32 = f
+    let n: u32 = 0
+    while at != owner { at = c.funcs[at.to_u64()].parent; n += 1 }
+    n
+}
+
+pub const NEW_CLOSURE: u32 = 0x8000_0000
+
+pub fn Code.compile(mut c: Code, mut h: Heap, f: u32, given: Block, args: V, env: [(V, V)]) -> u64 {
+    let b: Block = given
+    let errors: u64 = c.expand(mut h, mut b, args, env)
+    let ret: Block = c.simple(RET)
+    b = c.join(b, ret)
+    let pos: i64 = 0
+    let vars: Vec<u32> = []
+    let subs: u32 = 0
+    let i: u32 = b.first
+    while i != 0 {
+        let k: u64 = i.to_u64()
+        let it: Inst = c.insts[k]
+        pos += op_len(it.op)
+        if it.op == CALL_JQ { pos += it.number.to_i64() * 2 }
+        c.insts[k].pos = pos
+        c.insts[k].owner = f + 1
+        if op_flags(it.op) & VARIABLE != 0 && it.bound_by == i { c.insts[k].number = vars.len().to_u32(); vars.push(it.symbol) }
+        if it.op == CLOSURE_CREATE { c.insts[k].number = subs; subs += 1 }
+        i = it.next
+    }
+    if pos > 0xffff { c.locate(0, UNKNOWN, "function compiled to $pos bytes which is too long"); errors += 1 }
+    c.funcs[f.to_u64()].vars = move vars
+    if errors == 0 {
+        i = b.first
+        while i != 0 {
+            let it: Inst = c.insts[i.to_u64()]
+            if it.op == CLOSURE_CREATE {
+                let id: u32 = c.funcs.len().to_u32()
+                let params: Vec<u32> = []
+                let p: u32 = it.args.first
+                while p != 0 {
+                    c.insts[p.to_u64()].number = params.len().to_u32()
+                    c.insts[p.to_u64()].owner = id + 1
+                    params.push(c.insts[p.to_u64()].symbol)
+                    p = c.next(p)
+                }
+                c.funcs[f.to_u64()].subs.push(id)
+                c.funcs.push(Func { start: 0, size: 0, parent: f, takes: params.len().to_u32(), locals: 0, subs: [], name: it.symbol, params, vars: [] })
+                errors += c.compile(mut h, id, it.sub, args, env)
+            }
+            i = it.next
+        }
+    }
+    let start: u64 = c.words.len()
+    c.funcs[f.to_u64()].start = start
+    c.funcs[f.to_u64()].size = pos.to_u64()
+    if errors > 0 { return errors }
+    let most: i64 = -1
+    i = b.first
+    while i != 0 {
+        let it: Inst = c.insts[i.to_u64()]
+        let next: u32 = it.next
+        if op_len(it.op) == 0 { i = next; continue }
+        let flags: u32 = op_flags(it.op)
+        c.words.push(it.op.to_u32())
+        let by: Inst = c.insts[it.bound_by.to_u64()]
+        if it.op == CALL_BUILTIN {
+            c.words.push(it.number)
+            c.words.push(by.number)
+        } else if it.op == CALL_JQ {
+            c.words.push(it.number)
+            c.words.push(c.level(f, it.bound_by))
+            c.words.push(by.number | (if by.op == CLOSURE_CREATE { NEW_CLOSURE } else { 0u32 }))
+            let a: u32 = it.args.first
+            while a != 0 {
+                let ab: u32 = c.insts[a.to_u64()].bound_by
+                c.words.push(c.level(f, ab))
+                c.words.push(c.insts[ab.to_u64()].number | NEW_CLOSURE)
+                a = c.next(a)
+            }
+        } else if flags & (CONSTANT | VARIABLE) != 0 {
+            if flags & CONSTANT != 0 { c.words.push(c.consts.len().to_u32()); c.consts.push(it.constant) }
+            if flags & VARIABLE != 0 {
+                c.words.push(c.level(f, it.bound_by))
+                c.words.push(by.number)
+                if by.number.to_i64() > most { most = by.number.to_i64() }
+            }
+        } else if flags & BRANCH != 0 {
+            c.words.push((c.insts[it.target.to_u64()].pos - (c.words.len() - start).to_i64() - 1).to_u32())
+        }
+        i = next
+    }
+    c.funcs[f.to_u64()].locals = (most + 2).to_u32()
+    0
+}
+
+/// Compiles the whole program as function 0. Answers how many mistakes there are.
+pub fn Code.compile_all(mut c: Code, mut h: Heap, b: Block, args: V, env: [(V, V)]) -> u64 {
+    c.funcs.push(Func { start: 0, size: 0, parent: 0, takes: 0, locals: 0, subs: [], name: 0, params: [], vars: [] })
+    let errors: u64 = c.compile(mut h, 0, b, args, env)
+    if errors > 0 { return errors }
+    // A call that nothing comes after, and that needs nothing of this frame, can do without it.
+    for f in c.funcs {
+        let pc: u64 = f.start
+        while pc < f.start + f.size {
+            let op: u8 = c.words[pc].to_u8()
+            let size: u64 = op_len(op).to_u64()
+            if op == CALL_JQ {
+                size += c.words[pc + 1].to_u64() * 2
+                let near: bool = false
+                for a in 0..c.words[pc + 1].to_u64() + 1 { if c.words[pc + 2 + a * 2] == 0 { near = true } }
+                if !near {
+                    let q: u64 = pc + size
+                    while c.words[q] == JUMP { q = q + 2 + c.words[q + 1].to_u64() }
+                    if c.words[q] == RET { c.words[pc] = TAIL_CALL_JQ.to_u32() }
+                }
+            }
+            pc += size
+        }
+    }
+    0
+}
+
+/// A variable that no filter can name, and what loads it.
+pub fn Code.fresh_store(mut c: Code, name: str) -> Block { c.fresh(STOREV, name) }
+pub fn Code.load_of(mut c: Code, store: Block) -> Block { c.bound(LOADV, store) }
+pub fn Code.range_of(mut c: Code, store: Block) -> Block { c.bound(RANGE, store) }

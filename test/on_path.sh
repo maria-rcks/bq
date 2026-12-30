@@ -63,7 +63,8 @@ jq -n 'range(1000000)' | head -1; echo ${PIPESTATUS[0]}
 python3 -c "import subprocess as s;print(s.run(['jq','-c','.'],input=b'[1, 2]',capture_output=True))"
 python3 -c "import os;os.execvp('jq',['jq','-n','3'])"
 python3 -c "import subprocess as s;print(s.run('jq .a',shell=True,input=b'{',capture_output=True).returncode)"
-BLOOD_TOOLS_OFF=1 jq -c . d/a.json
+jq -c '[.v[]?|tostring]|reverse' d/a.json d/b.json
+env -i TZ=Asia/Tokyo "$(command -v jq)" -n '1e9|localtime|todate'
 command -V jq | sed 's/ .*//'
 ln -s "$(command -v jq)" ./link; ./link -c .v d/a.json; ./link .v.x d/a.json 2>&1 | sed 's/^[^:]*: //'
 C

@@ -1,0 +1,98 @@
+/// The system calls of the fast paths, and what they need to know about the process.
+namespace host
+
+pub extern service HostSys {
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn fcntl(fd: i32, cmd: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn fcntl_with(fd: i32, cmd: i32, value: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
+    fn poll(@ptr mut watched: [u64], count: u64, wait: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn tee(from: i32, to: i32, n: u64, flags: u32) -> i64 fails { std.os.Errno } = "tee";
+    fn ioctl(fd: i32, what: u64, @ptr mut into: [i32]) -> i32 fails { std.os.Errno } = "ioctl";
+    fn signal(number: i32, handler: u64) -> u64 = "signal";
+    fn getrlimit(what: i32, @ptr mut into: [u64]) -> i32 fails { std.os.Errno } = "getrlimit";
+    /// What to say, with a zero byte at its end, and how to end when no memory is left. It must stay in place.
+    fn when_empty(@ptr said: [u8], code: i32) = "bt_when_empty";
+}
+
+/// Whether file descriptor `fd` is open.
+pub fn fd_open(fd: i32) -> bool needs { HostSys } {
+    try { let _ = HostSys.fcntl(fd, 1i32)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Whether standard input can be read the usual way: open, not a folder, and not set to
+/// non-blocking, where a read fails instead of waiting.
+pub fn stdin_readable() -> bool needs { HostSys, std.sys.Fs } {
+    let flags: i32 = try { HostSys.fcntl(0i32, 3i32)? } catch { std.os.Errno { .. } => return false }
+    if (flags & 0o4000i32) != 0i32 { return false }
+    try {
+        !(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/fd/0"))?.kind is .Dir)
+    } catch { std.sys.IoError { .. } => true }
+}
+
+/// Whether this process runs under ordinary conditions: reading and writing wait when they have to, a
+/// reader that leaves ends the program, and there is no tight limit on memory or the stack. The fast paths
+/// leave everything else to the engine, which goes by jq in each case.
+pub fn at_ease(reads: bool, writes: bool) -> bool needs { HostSys } {
+    for fd in [0i32, 1i32] {
+        if (fd == 0i32 && !reads) || (fd == 1i32 && !writes) { continue }
+        let flags: i32 = try { HostSys.fcntl(fd, 3i32)? } catch { std.os.Errno { .. } => return false }
+        if (flags & 0o4000i32) != 0i32 { return false }
+    }
+    let pipes: u64 = HostSys.signal(13i32, 0u64)
+    if pipes != 0u64 { let _ = HostSys.signal(13i32, pipes); return false }
+    let room: [u64; 2] = [0u64; 2]
+    // The data segment, the stack and the address space.
+    for (what, least) in [(2i32, 1_073_741_824u64), (3i32, 1_048_576u64), (9i32, 1_073_741_824u64)] {
+        let known: bool = try { let _ = HostSys.getrlimit(what, mut room)?; true } catch { std.os.Errno { .. } => false }
+        if !known || room[0] < least { return false }
+    }
+    true
+}
+
+/// All that is still to come on standard input when that is a pipe, without taking any of it out: whoever reads
+/// the pipe next finds everything. `.None` when its writer isn't through soon after its first bytes, or when
+/// there is more than a pipe holds. Until the first byte is there anyone would have to wait.
+pub fn whole_pipe() -> Option<std.bytes.Bytes> needs { HostSys } {
+    let size: i32 = try { HostSys.fcntl(0i32, 1032i32)? } catch { std.os.Errno { .. } => return .None }
+    let first: [u64; 1] = [1u64 << 32u64]
+    loop {
+        try { let _ = HostSys.poll(mut first, 1u64, 0i32 - 1i32)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { return .None } }
+        break
+    }
+    let waiting: [i32; 1] = [0i32]
+    let tries: u64 = 0u64
+    loop {
+        // Asked for nothing, it only reports that every writer is gone.
+        let ended: [u64; 1] = [0u64]
+        try { let _ = HostSys.poll(mut ended, 1u64, 1i32)? } catch { std.os.Errno { code } => if code != 4i32 { return .None } }
+        try { let _ = HostSys.ioctl(0i32, 0x541bu64, mut waiting)? } catch { std.os.Errno { .. } => return .None }
+        if waiting[0] < 0i32 || waiting[0] > size - 4_096i32 { return .None }
+        if ((ended[0] >> 48u64) & 16u64) != 0u64 { break }
+        tries += 1u64
+        if tries > 20u64 { return .None }
+    }
+    let there: u64 = waiting[0].to_u64()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if there == 0u64 { return .Some(out) }
+    let ends: [i32; 2] = [0i32; 2]
+    try { let _ = HostSys.pipe2(mut ends, 0o2000000i32)? } catch { std.os.Errno { .. } => return .None }
+    let _ = try HostSys.fcntl_with(ends[1], 1031i32, size)
+    // 2 is SPLICE_F_NONBLOCK.
+    let copied: i64 = try { HostSys.tee(0i32, ends[1], there, 2u32)? } catch { std.os.Errno { .. } => 0i64 }
+    let _ = try HostSys.close(ends[1])
+    if copied == there.to_i64() {
+        out.resize(there, 0u8)
+        let got: u64 = 0u64
+        while got < there {
+            let n: i64 = try { HostSys.read(ends[0], mut out.slice_mut(got, there), there - got)? } catch { std.os.Errno { code } => if code == 4i32 { continue } else { break } }
+            if n <= 0i64 { break }
+            got += n.to_u64()
+        }
+        out.truncate(got)
+    }
+    let _ = try HostSys.close(ends[0])
+    if out.len() == there { .Some(move out) } else { .None }
+}

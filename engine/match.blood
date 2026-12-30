@@ -1,0 +1,717 @@
+/// Matches what `pattern.blood` read, by trying one way after the other as Oniguruma does. Ways that are left
+/// to try, and values to put back, wait on one stack, so the depth of a pattern costs no recursion.
+namespace engine
+
+priv enum Op {
+    Char { c: u32 }
+    /// Characters that take no notice of case, folded.
+    Fold { cps: Vec<u32> }
+    Set { set: u32, not: bool }
+    Any
+    /// As many of a class as there are, and one fewer each time that turns out wrong.
+    Run { set: u32, not: bool, any: bool }
+    /// Tries `first`, later `then`.
+    Split { first: u32, then: u32 }
+    Jump { to: u32 }
+    Save { slot: u32 }
+    /// Remembers the place, and leaves the loop at `out` when it is still the same.
+    Mark { slot: u32 }
+    Same { slot: u32, out: u32 }
+    /// A loop that counts.
+    Zero { slot: u32 }
+    Loop { slot: u32, low: i64, high: i64, greedy: bool, body: u32 }
+    /// Remembers the height of the stack, and drops the ways above it.
+    Height { slot: u32 }
+    Cut { slot: u32 }
+    /// The same for a look-ahead, back at the place where it began.
+    Return { slot: u32, place: u32 }
+    /// Undoes everything up to that height, and fails.
+    Refuse { slot: u32 }
+    Back { chars: u64 }
+    Edge { at: Edge }
+    Again { groups: Vec<u32>, fold: bool }
+    When { groups: Vec<u32>, no: u32 }
+    Call { to: u32 }
+    Leave
+    Keep
+    Absent { end: u32, kind: u8 }
+    Limit { slot: u32 }
+    Unlimit { slot: u32 }
+    Callout { id: u32 }
+    Fail
+    Mismatch
+    Match
+}
+
+priv struct Frame { ret: u32, below: u32 }
+
+pub struct Regex {
+    ops: Vec<Op>
+    sets: Vec<CharSet>
+    pub groups: u32
+    pub names: Vec<(Vec<u8>, u32)>
+    slots: u32
+    group_at: Vec<u32>
+    calls: Vec<(u32, u32)>
+    recursive: bool
+    callouts: Vec<Callout>
+    /// Whether this is in a look-behind, where a character never stands for several, and the sets made for that.
+    behind: bool
+    sets_more: Vec<CharSet>
+    /// What every match holds, and how many characters it has at least.
+    musts: Vec<Vec<Op>>
+    least: u64
+    longest: bool
+    not_empty: bool
+    /// Which bytes a match can begin with, and whether that says anything.
+    first: [bool; 256]
+    choosy: bool
+}
+
+// Slot 0 is where the match is reported to begin, 1 the frame of the running call, 2 how far it may look.
+priv const S_KEEP: u64 = 0
+priv const S_FRAME: u64 = 1
+priv const S_LIMIT: u64 = 2
+priv const S_GROUPS: u64 = 3
+
+pub fn Regex.compile(d: [u8], opts: u8) -> Regex fails { BadPattern } {
+    let p: Pattern = Pattern.empty()
+    let root: u32 = read_pattern(d, opts, mut p)?
+    let r: Regex = Regex { ops: [], sets: [], groups: p.groups, names: [], slots: (S_GROUPS.to_u32() + (p.groups + 1) * 2), group_at: Vec.filled((p.groups + 1).to_u64(), 0u32), calls: [], recursive: p.calls, callouts: [], behind: false, sets_more: [], musts: [], least: 0,
+        longest: opts & FIND_LONGEST != 0, not_empty: opts & NOT_EMPTY != 0, first: [false; 256], choosy: true }
+    r.least = p.width(root, 0).0
+    let row: Vec<u32> = []
+    let all: Vec<Vec<u32>> = []
+    if !p.calls { p.musts(root, mut row, mut all); if !row.is_empty() { all.push(row) } }
+    for o in all {
+        let ops: Vec<Op> = []
+        for k in o { match p.nodes[k.to_u64()] { .Chars { cps, .. } => ops.push(.Char { c: cps[0] }), .Class { set, not } => ops.push(.Set { set, not }), _ => {} } }
+        r.musts.push(move ops)
+    }
+    r.emit(p, root)
+    r.ops.push(.Match)
+    if p.calls {
+        // Each group that is called gets its own copy behind the program, which returns.
+        let done: u64 = 0
+        while done < r.calls.len() {
+            let g: u32 = r.calls[done].1
+            if r.group_at[g.to_u64()] == 0 {
+                r.group_at[g.to_u64()] = r.here()
+                r.emit(p, p.group_nodes[g.to_u64()])
+                r.ops.push(.Leave)
+            }
+            done += 1
+        }
+        for (at, g) in r.calls { r.ops[at.to_u64()] = .Call { to: r.group_at[g.to_u64()] } }
+    }
+    let through: bool = r.starts(p, root)
+    if through { r.choosy = false }
+    r.sets = std.mem.take(mut p.sets)
+    let more: Vec<CharSet> = std.mem.take(mut r.sets_more)
+    for x in more { r.sets.push(x.clone()) }
+    r.names = std.mem.take(mut p.names)
+    r.callouts = std.mem.take(mut p.callouts)
+    move r
+}
+
+pub fn Regex.here(r: Regex) -> u32 { r.ops.len().to_u32() }
+pub fn Regex.slot(mut r: Regex) -> u32 { r.slots += 1; r.slots - 1 }
+
+/// Marks the bytes that `n` can begin with. True when it can take nothing, so that what follows counts too.
+pub fn Regex.starts(mut r: Regex, p: Pattern, n: u32) -> bool {
+    match p.nodes[n.to_u64()] {
+        .Chars { cps, fold } => {
+            if cps.is_empty() { return true }
+            if fold { let c: u32 = cps[0]; if c >= 128 || c == 's' || c == 'S' || c == 'k' || c == 'K' || c == 'i' || c == 'I' || c == 'f' || c == 'F' || cps.len() > 1 { r.choosy = false; return false }; if word_start(c.to_u8()) { r.first[(c ^ 32).to_u64()] = true } }
+            let b: str = std.text.from_scalar(if cps[0] > 0x10ffff { 0xfffdu32 } else { cps[0] })
+            r.first[b.byte(0).to_u64()] = true
+            false
+        },
+        .Class { set, not } => {
+            for c in 0..128u64 { if p.sets[set.to_u64()].has(c.to_u32()) != not { r.first[c] = true } }
+            let wide: bool = not
+            if !wide { for x in p.sets[set.to_u64()].ranges { if x.1 >= 128 { wide = true } } }
+            if wide { for c in 128..256u64 { r.first[c] = true } }
+            false
+        },
+        .List { of } => { for k in of { if !r.starts(p, k) { return false } }; true },
+        .Alt { of } => { let e: bool = false; for k in of { if r.starts(p, k) { e = true } }; e },
+        .Repeat { of, low, .. } => r.starts(p, of) || low == 0,
+        .Group { of, .. } | .Atomic { of } | .Plain { of } => r.starts(p, of),
+        .Empty | .Anchor { .. } | .Behind { .. } => true,
+        _ => { r.choosy = false; false },
+    }
+}
+
+pub fn Regex.emit(mut r: Regex, p: Pattern, n: u32) {
+    match p.nodes[n.to_u64()] {
+        .Empty => {},
+        .Fail => r.ops.push(.Fail),
+        .Mismatch => r.ops.push(.Mismatch),
+        .Callout { id } => if !(p.callouts[id.to_u64()].what is .Nothing) { r.ops.push(.Callout { id }) },
+        .Keep => r.ops.push(.Keep),
+        .Any => r.ops.push(.Any),
+        .Class { set, not } => r.ops.push(.Set { set, not }),
+        .Anchor { at } => r.ops.push(.Edge { at }),
+        .Chars { cps, fold } => {
+            if !fold { for c in cps { r.ops.push(.Char { c }) }; return }
+            let all: Vec<u32> = []
+            if r.behind { for c in cps { r.sets_more.push(single_folds(c)); r.ops.push(.Set { set: (p.sets.len() + r.sets_more.len() - 1).to_u32(), not: false }) }; return }
+            for c in cps { let f: [u32; 3] = folded(c); if f[0] == 0 { all.push(c) } else { for x in f { if x != 0 { all.push(x) } } } }
+            r.ops.push(.Fold { cps: all })
+        },
+        .Same { groups, fold } => r.ops.push(.Again { groups: groups.clone(), fold }),
+        .List { of } => { for k in of { r.emit(p, k) } },
+        .Alt { of } => {
+            let ends: Vec<u64> = []
+            for i in 0..of.len() {
+                if i + 1 == of.len() { r.emit(p, of[i]); break }
+                let at: u64 = r.ops.len()
+                r.ops.push(.Fail)
+                r.emit(p, of[i])
+                ends.push(r.ops.len())
+                r.ops.push(.Fail)
+                r.ops[at] = .Split { first: at.to_u32() + 1, then: r.here() }
+            }
+            let to: u32 = r.here()
+            for e in ends { r.ops[e] = .Jump { to } }
+        },
+        .Group { of, number } => {
+            if number == 0 { r.emit(p, of); return }
+            r.ops.push(.Save { slot: S_GROUPS.to_u32() + number * 2 })
+            r.emit(p, of)
+            r.ops.push(.Save { slot: S_GROUPS.to_u32() + number * 2 + 1 })
+        },
+        .Plain { of } => r.emit(p, of),
+        .Atomic { of } => { let s: u32 = r.slot(); r.ops.push(.Height { slot: s }); r.emit(p, of); r.ops.push(.Cut { slot: s }) },
+        .Ahead { of, not } => r.look(p, of, not, 0, false),
+        .Behind { of, not, chars } => { let was: bool = r.behind; r.behind = true; r.look(p, of, not, chars, true); r.behind = was },
+        .When { groups, cond, yes, no } => {
+            let at: u64 = r.ops.len()
+            let s: u32 = 0
+            if groups.is_empty() { s = r.slot(); r.ops.push(.Height { slot: s }); at += 1; r.ops.push(.Fail); r.emit(p, cond); r.ops.push(.Cut { slot: s }) } else { r.ops.push(.Fail) }
+            r.emit(p, yes)
+            let j: u64 = r.ops.len()
+            r.ops.push(.Fail)
+            let other: u32 = r.here()
+            r.emit(p, no)
+            r.ops[j] = .Jump { to: r.here() }
+            r.ops[at] = if groups.is_empty() { .Split { first: at.to_u32() + 1, then: other } } else { .When { groups: groups.clone(), no: other } }
+        },
+        .Call { group, .. } => { r.calls.push((r.here(), group)); r.ops.push(.Fail) },
+        .Absent { of, then, kind } => {
+            if kind == 3 { r.ops.push(.Absent { end: 0, kind }); return }
+            let s: u32 = 0
+            if kind == 1 { s = r.slot(); r.ops.push(.Limit { slot: s }) }
+            let at: u64 = r.ops.len()
+            r.ops.push(.Fail)
+            // With another absent group in it Oniguruma forgets where to stop, as that one puts the end back.
+            if p.has_absent(of) { r.ops.push(.Fail) } else { r.emit(p, of) }
+            r.ops.push(.Match)
+            let end: u32 = r.here()
+            r.ops[at] = .Absent { end, kind }
+            if kind == 1 { r.emit(p, then); r.ops.push(.Unlimit { slot: s }) }
+        },
+        .Repeat { of, low, high, greedy } => r.repeat(p, of, low, high, greedy),
+    }
+}
+
+pub fn Regex.look(mut r: Regex, p: Pattern, of: u32, not: bool, back: u64, behind: bool) {
+    let s: u32 = r.slot()
+    let place: u32 = r.slot()
+    r.ops.push(.Height { slot: s })
+    r.ops.push(.Mark { slot: place })
+    let at: u64 = r.ops.len()
+    if not { r.ops.push(.Fail) }
+    if back > 0 { r.ops.push(.Back { chars: back }) }
+    r.emit(p, of)
+    if not { r.ops.push(.Refuse { slot: s }); r.ops[at] = .Split { first: at.to_u32() + 1, then: r.here() } }
+    // Where a look-behind ends is taken for where it began, which only differs in the middle of a character.
+    else if behind { r.ops.push(.Cut { slot: s }) } else { r.ops.push(.Return { slot: s, place }) }
+}
+
+pub fn Regex.repeat(mut r: Regex, p: Pattern, of: u32, low: i64, high: i64, greedy: bool) {
+    if high == 0 { return }
+    let empty: bool = p.width(of, 0).0 == 0
+    let single: Option<Op> = match p.nodes[of.to_u64()] { .Class { set, not } => .Some(.Run { set, not, any: false }), .Any => .Some(.Run { set: 0, not: false, any: true }), _ => .None }
+    let from: u64 = r.ops.len()
+    let most: i64 = if high == FOREVER { low } else { high }
+    // Once only to see how long it gets.
+    let calls: u64 = r.calls.len()
+    r.emit(p, of)
+    let size: i64 = (r.ops.len() - from).to_i64()
+    r.ops.truncate(from)
+    r.calls.truncate(calls)
+    if most > 1 && size * most > 400 && !r.recursive {
+        let count: u32 = r.slot()
+        let place: u32 = r.slot()
+        r.ops.push(.Zero { slot: count })
+        let at: u64 = r.ops.len()
+        r.ops.push(.Fail)
+        let body: u32 = r.here()
+        if empty { r.ops.push(.Mark { slot: place }) }
+        r.emit(p, of)
+        let check: u64 = r.ops.len()
+        if empty { r.ops.push(.Fail) }
+        r.ops.push(.Loop { slot: count, low, high, greedy, body })
+        if empty { r.ops[check] = .Same { slot: place, out: r.here() } }
+        let out: u32 = r.here()
+        r.ops[at] = if low > 0 { .Jump { to: body } } else if greedy { .Split { first: body, then: out } } else { .Split { first: out, then: body } }
+        return
+    }
+    for _ in 0..low { r.emit(p, of) }
+    if high == FOREVER {
+        if greedy && single is .Some(op) { r.ops.push(op.clone()); return }
+        let place: u32 = r.slot()
+        let at: u64 = r.ops.len()
+        r.ops.push(.Fail)
+        if empty { r.ops.push(.Mark { slot: place }) }
+        r.emit(p, of)
+        let check: u64 = r.ops.len()
+        if empty { r.ops.push(.Fail) }
+        r.ops.push(.Jump { to: at.to_u32() })
+        let out: u32 = r.here()
+        if empty { r.ops[check] = .Same { slot: place, out } }
+        r.ops[at] = if greedy { .Split { first: at.to_u32() + 1, then: out } } else { .Split { first: out, then: at.to_u32() + 1 } }
+        return
+    }
+    let splits: Vec<u64> = []
+    for _ in low..high { splits.push(r.ops.len()); r.ops.push(.Fail); r.emit(p, of) }
+    let out: u32 = r.here()
+    for s in splits { r.ops[s] = if greedy { .Split { first: s.to_u32() + 1, then: out } } else { .Split { first: out, then: s.to_u32() + 1 } } }
+}
+
+/// Something to go back to: another way (`slot` is [[NOWHERE]]), an old value of a slot, or a [[Op.Run]]
+/// that can give back characters down to `old`.
+@derive(Copy)
+priv struct Back { slot: u32, pc: u32, pos: u64, old: i64 }
+
+priv const A_RUN: u32 = 0xffff_fffe
+/// A callout that wants to know when it is given up; `pc` is its number.
+priv const A_CALLOUT: u32 = 0xffff_fffd
+
+pub struct Matcher {
+    slots: Vec<i64>
+    stack: Vec<Back>
+    frames: Vec<Frame>
+    tries: u64
+    /// What each callout has counted, and in which attempt; unset when that is 0.
+    counts: Vec<(i64, u64)>
+    attempt: u64
+}
+
+pub fn Matcher.new() -> Matcher { Matcher { slots: [], stack: [], frames: [], tries: 0, counts: [], attempt: 0 } }
+
+/// More than this many wrong turns from one place is an error, as in Oniguruma.
+priv const MOST_TRIES: u64 = 10_000_000
+/// After so many it is worth looking whether there can be a match at all.
+priv const LATE: u64 = 20_000
+
+@inline
+pub fn Matcher.set(mut m: Matcher, slot: u64, v: i64) {
+    m.stack.push(Back { slot: slot.to_u32(), pc: 0, pos: 0, old: m.slots[slot] })
+    m.slots[slot] = v
+}
+
+/// Drops the ways to try above `height`, but not the values to put back.
+pub fn Matcher.cut(mut m: Matcher, height: u64) {
+    let k: u64 = height
+    for i in height..m.stack.len() { let b: Back = m.stack[i]; if b.slot != NOWHERE && b.slot != A_RUN { m.stack[k] = b; k += 1 } }
+    m.stack.truncate(k)
+}
+
+/// Takes back what `b` stands for, which isn't a way to try.
+@inline
+pub fn Matcher.undo(mut m: Matcher, r: Regex, b: Back) {
+    if b.slot < A_CALLOUT { m.slots[b.slot.to_u64()] = b.old } else if b.slot == A_CALLOUT { r.call_back(mut m, b.pc.to_u64()) }
+}
+
+/// What a callout has counted in this attempt.
+pub fn Matcher.counted(m: Matcher, id: u64) -> i64 { if m.counts[id].1 == m.attempt { m.counts[id].0 } else { 0 } }
+
+pub fn Matcher.number(m: Matcher, a: (i64, bool)) -> i64 { if a.1 { m.counted(a.0.to_u64()) } else { a.0 } }
+
+/// Runs a callout: 1 to go on, 0 to try something else, or the number of an error.
+pub fn Regex.call_out(r: Regex, mut m: Matcher, id: u64) -> i64 {
+    let c: Callout = r.callouts[id]
+    match c.what {
+        .Nothing => 1,
+        .Error => if c.left.0 >= 0 || is_in_names(c.left.0) { INVALID_BODY } else { c.left.0 },
+        .Compare => {
+            let a: i64 = m.number(c.left)
+            let b: i64 = m.number(c.right)
+            let kind: i64 = match c.how { "==" => 0, "!=" => 1, "<" => 2, ">" => 3, "<=" => 4, ">=" => 5, _ => return INVALID_ARG }
+            m.counts[id] = (kind, m.attempt)
+            let yes: bool = match kind { 0 => a == b, 1 => a != b, 2 => a < b, 3 => a > b, 4 => a <= b, _ => a >= b }
+            if yes { 1 } else { 0 }
+        },
+        .Most | .Count | .Total => {
+            if c.how != "X" && c.how != "<" && c.how != ">" { return INVALID_ARG }
+            let n: i64 = if c.what is .Total { m.counts[id].0 } else { m.counted(id) }
+            if c.how != "<" { if c.what is .Most && n >= m.number(c.left) { return 0 }; n += 1 }
+            m.counts[id] = (n, m.attempt)
+            m.stack.push(Back { slot: A_CALLOUT, pc: id.to_u32(), pos: 0, old: 0 })
+            1
+        },
+    }
+}
+
+/// The way over a callout was given up.
+pub fn Regex.call_back(r: Regex, mut m: Matcher, id: u64) {
+    let c: Callout = r.callouts[id]
+    let n: i64 = if c.what is .Total { m.counts[id].0 } else { m.counted(id) }
+    if c.how == "<" { if c.what is .Most && n >= m.number(c.left) { return }; n += 1 } else if c.how == "X" { n -= 1 }
+    m.counts[id] = (n, m.attempt)
+}
+
+priv const INVALID_BODY: i64 = -230
+priv const INVALID_ARG: i64 = -232
+
+/// Errors whose text has a name in it, which a callout can't give.
+priv fn is_in_names(n: i64) -> bool { (n >= -217 && n <= -215) || (n >= -220 && n <= -218) || n == -223 }
+
+/// Oniguruma's errors by number, for `(*ERROR{-3})`.
+priv const ERRORS: [(i64, str); 71] = [
+    (-2, "no support in this configuration"), (-3, "abort"), (-5, "fail to memory allocation"), (-6, "undefined type (bug)"),
+    (-11, "internal parser error (bug)"), (-12, "stack error (bug)"), (-13, "undefined bytecode (bug)"), (-14, "unexpected bytecode (bug)"),
+    (-15, "match-stack limit over"), (-16, "parse depth limit over"), (-17, "retry-limit-in-match over"), (-18, "retry-limit-in-search over"),
+    (-19, "subexp-call-limit-in-search over"), (-21, "default multibyte-encoding is not set"), (-22, "can't convert to wide-char on specified multibyte-encoding"), (-23, "fail to initialize"),
+    (-30, "invalid argument"), (-100, "end pattern at left brace"), (-101, "end pattern at left bracket"), (-102, "empty char-class"),
+    (-103, "premature end of char-class"), (-104, "end pattern at escape"), (-105, "end pattern at meta"), (-106, "end pattern at control"),
+    (-108, "invalid meta-code syntax"), (-109, "invalid control-code syntax"), (-110, "char-class value at end of range"), (-111, "char-class value at start of range"),
+    (-112, "unmatched range specifier in char-class"), (-113, "target of repeat operator is not specified"), (-114, "target of repeat operator is invalid"), (-115, "nested repeat operator"),
+    (-116, "unmatched close parenthesis"), (-117, "end pattern with unmatched parenthesis"), (-118, "end pattern in group"), (-119, "undefined group option"),
+    (-120, "invalid group option"), (-121, "invalid POSIX bracket type"), (-122, "invalid pattern in look-behind"), (-123, "invalid repeat range {lower,upper}"),
+    (-200, "too big number"), (-201, "too big number for repeat range"), (-202, "upper is smaller than lower in repeat range"), (-203, "empty range in char class"),
+    (-204, "mismatch multibyte code length in char-class range"), (-205, "too many multibyte code ranges are specified"), (-206, "too short multibyte code string"), (-207, "too big backref number"),
+    (-208, "invalid backref number/name"), (-209, "numbered backref/call is not allowed. (use name)"), (-210, "too many captures"), (-212, "too long wide-char value"),
+    (-213, "undefined operator"), (-214, "group name is empty"), (-221, "never ending recursion"), (-222, "group number is too big for capture history"),
+    (-224, "invalid if-else syntax"), (-225, "invalid absent group pattern"), (-226, "invalid absent group generator pattern"), (-227, "invalid callout pattern"),
+    (-228, "invalid callout name"), (-229, "undefined callout name"), (-230, "invalid callout body"), (-231, "invalid callout tag name"),
+    (-232, "invalid callout arg"), (-400, "invalid code point value"), (-401, "too big wide-char value"), (-402, "not supported encoding combination"),
+    (-403, "invalid combination of options"), (-406, "very inefficient pattern"), (-500, "library is not initialized"),
+]
+
+priv fn error_text(n: i64) -> str { for (k, t) in ERRORS { if k == n { return t.clone() } }; "undefined error code" }
+
+@inline
+priv fn back_one(d: [u8], at: u64) -> u64 { let i: u64 = at - 1; while i > 0 && d[i] & 0xc0 == 0x80 { i -= 1 }; i }
+
+priv fn word_at(d: [u8], at: u64) -> bool { at < d.len && is_word(char_at(d, at)) }
+priv fn word_before(d: [u8], at: u64) -> bool { at > 0 && is_word(char_at(d, back_one(d, at))) }
+
+/// Runs from `start` at operation `pc`. The end of the match, -1 for none, -2 when there were too many tries, -3 for `(*ERROR)`.
+pub fn Regex.run(r: Regex, mut m: Matcher, d: [u8], start: u64, search: u64, first: u32, floor: u64) -> i64 {
+    let pc: u64 = first.to_u64()
+    let s: u64 = start
+    loop {
+        let limit: u64 = m.slots[S_LIMIT].to_u64()
+        let ok: bool = true
+        let next: u64 = pc + 1
+        match r.ops[pc] {
+            .Char { c } => { if s < limit && char_at(d, s) == c { s += char_len_at(d, s) } else { ok = false } },
+            .Set { set, not } => { if s < limit && r.sets[set.to_u64()].has(char_at(d, s)) != not { s += char_len_at(d, s) } else { ok = false } },
+            .Any => { if s < limit { s += char_len_at(d, s) } else { ok = false } },
+            .Fold { cps } => {
+                let i: u64 = 0
+                while i < cps.len() {
+                    if s >= limit { ok = false; break }
+                    let c: u32 = char_at(d, s)
+                    let f: [u32; 3] = folded(c)
+                    if f[0] == 0 { f[0] = c }
+                    for x in f { if x == 0 { break }; if i >= cps.len() || cps[i] != x { ok = false; break }; i += 1 }
+                    if !ok { break }
+                    s += char_len_at(d, s)
+                }
+            },
+            .Run { set, not, any } => {
+                let from: u64 = s
+                if any { s = limit } else { while s < limit && r.sets[set.to_u64()].has(char_at(d, s)) != not { s += char_len_at(d, s) } }
+                if s > from { m.stack.push(Back { slot: A_RUN, pc: next.to_u32(), pos: s, old: from.to_i64() }) }
+            },
+            .Split { first: a, then } => { m.stack.push(Back { slot: NOWHERE, pc: then, pos: s, old: 0 }); next = a.to_u64() },
+            .Jump { to } => { next = to.to_u64() },
+            .Save { slot } => m.set(slot.to_u64(), s.to_i64()),
+            .Mark { slot } => m.set(slot.to_u64(), s.to_i64()),
+            .Same { slot, out } => { if m.slots[slot.to_u64()] == s.to_i64() { next = out.to_u64() } },
+            .Zero { slot } => m.set(slot.to_u64(), 0),
+            .Loop { slot, low, high, greedy, body } => {
+                let n: i64 = m.slots[slot.to_u64()] + 1
+                m.set(slot.to_u64(), n)
+                if high != FOREVER && n >= high {} else if n < low { next = body.to_u64() }
+                else if greedy { m.stack.push(Back { slot: NOWHERE, pc: next.to_u32(), pos: s, old: 0 }); next = body.to_u64() }
+                else { m.stack.push(Back { slot: NOWHERE, pc: body, pos: s, old: 0 }) }
+            },
+            .Height { slot } => { let h: i64 = m.stack.len().to_i64(); m.set(slot.to_u64(), h) },
+            .Cut { slot } => m.cut(m.slots[slot.to_u64()].to_u64()),
+            .Return { slot, place } => { s = m.slots[place.to_u64()].to_u64(); m.cut(m.slots[slot.to_u64()].to_u64()) },
+            .Refuse { slot } => {
+                // Behind the height there are the old height, the old place, and the way out, which isn't taken.
+                let h: u64 = m.slots[slot.to_u64()].to_u64()
+                while m.stack.len() > h { let b: Back = m.stack[m.stack.len() - 1]; m.stack.truncate(m.stack.len() - 1); m.undo(r, b) }
+                ok = false
+            },
+            .Back { chars } => { for _ in 0..chars { if s == 0 { ok = false; break }; s = back_one(d, s) } },
+            .Edge { at } => {
+                ok = match at {
+                    .TextStart => s == 0,
+                    .TextEnd => s == d.len,
+                    .LastLine => s == d.len || (s + 1 == d.len && d[s] == '\n'),
+                    .LineStart => s == 0 || (d[s - 1] == '\n' && s < d.len),
+                    .LineEnd => s == d.len || d[s] == '\n',
+                    .SearchStart => s == search,
+                    .Word => word_before(d, s) != word_at(d, s),
+                    .NotWord => word_before(d, s) == word_at(d, s),
+                    .Segment => segment_edge(d, s),
+                    .NotSegment => !segment_edge(d, s),
+                }
+            },
+            .Again { groups, fold } => {
+                ok = false
+                let i: u64 = groups.len()
+                while i > 0 {
+                    i -= 1
+                    let g: u64 = S_GROUPS + groups[i].to_u64() * 2
+                    let a: i64 = m.slots[g]
+                    let b: i64 = m.slots[g + 1]
+                    if a < 0 || b < 0 { continue }
+                    let part: [u8] = d[a.to_u64()..std.num.max(a, b).to_u64()]
+                    if fold {
+                        if part.len <= limit - s { if same_folded(d, part, s) is .Some(x) { s = x; ok = true } }
+                    } else if part.len <= limit - s && std.bytes.eq(d[s..s + part.len], part) { s += part.len; ok = true }
+                    if ok { break }
+                }
+            },
+            .When { groups, no } => { let some: bool = false; for g in groups { if m.slots[S_GROUPS + g.to_u64() * 2 + 1] >= 0 { some = true } }; if !some { next = no.to_u64() } },
+            .Call { to } => { m.frames.push(Frame { ret: next.to_u32(), below: m.slots[S_FRAME].to_u32() }); let f: i64 = m.frames.len().to_i64(); m.set(S_FRAME, f); next = to.to_u64() },
+            .Leave => { let k: u64 = m.slots[S_FRAME].to_u64() - 1; let to: u32 = m.frames[k].ret; let below: i64 = m.frames[k].below.to_i64(); m.set(S_FRAME, below); next = to.to_u64() },
+            .Keep => m.set(S_KEEP, s.to_i64()),
+            .Limit { slot } => m.set(slot.to_u64(), limit.to_i64()),
+            .Unlimit { slot } => { let was: i64 = m.slots[slot.to_u64()]; m.set(S_LIMIT, was) },
+            .Absent { end, kind } => {
+                if kind == 3 { m.set(S_LIMIT, d.len.to_i64()) } else {
+let far: u64 = r.without(mut m, d, s, search, pc.to_u32() + 1, limit)
+                    next = end.to_u64()
+                    if kind == 0 { if far > s { m.stack.push(Back { slot: A_RUN, pc: end, pos: far, old: s.to_i64() }) }; s = far }
+                    else { m.set(S_LIMIT, far.to_i64()) }
+                }
+            },
+            .Callout { id } => { let e: i64 = r.call_out(mut m, id.to_u64()); if e == -1 { return -1 }; if e < 0 { return e - 1_000 }; ok = e == 1 },
+            .Fail => { ok = false },
+            .Mismatch => return -1,
+            .Match => return s.to_i64(),
+        }
+        if ok { pc = next; continue }
+        m.tries += 1
+        if m.tries == LATE { if r.hopeless(d, start) { return -4 } }
+        if m.tries > MOST_TRIES { return -2 }
+        loop {
+            let n: u64 = m.stack.len()
+            if n <= floor { return -1 }
+            let b: Back = m.stack[n - 1]
+            if b.slot == NOWHERE { m.stack.truncate(n - 1); pc = b.pc.to_u64(); s = b.pos; break }
+            if b.slot == A_RUN {
+                s = back_one(d, b.pos)
+                if s.to_i64() <= b.old { s = b.old.to_u64(); m.stack.truncate(n - 1) } else { m.stack[n - 1].pos = s }
+                pc = b.pc.to_u64()
+                break
+            }
+            m.stack.truncate(n - 1)
+            m.undo(r, b)
+        }
+    }
+}
+
+/// Whether nothing from `from` on can match, because something is missing that every match holds. Oniguruma looks for
+/// that first, so it says no where trying all ways would come to an error.
+pub fn Regex.hopeless(r: Regex, d: [u8], from: u64) -> bool {
+    if d.len - from < r.least { return true }
+    for ops in r.musts {
+        let i: u64 = from
+        let found: bool = false
+        while i < d.len && !found {
+            let k: u64 = i
+            found = true
+            for o in ops {
+                let yes: bool = k < d.len && match o { .Char { c } => char_at(d, k) == c, .Set { set, not } => r.sets[set.to_u64()].has(char_at(d, k)) != not, _ => true }
+                if !yes { found = false; break }
+                k += char_len_at(d, k)
+            }
+            i += char_len_at(d, i)
+        }
+        if !found { return true }
+    }
+    false
+}
+
+/// Where the part at `pc` first matches from `s` on, or `limit`. An absent group stops there, so it doesn't take the
+/// beginning of what it must not hold either.
+pub fn Regex.without(r: Regex, mut m: Matcher, d: [u8], s: u64, search: u64, pc: u32, limit: u64) -> u64 {
+    let i: u64 = s
+    while i <= limit {
+        let floor: u64 = m.stack.len()
+        let e: i64 = r.run(mut m, d, i, search, pc, floor)
+        while m.stack.len() > floor { let b: Back = m.stack[m.stack.len() - 1]; m.stack.truncate(m.stack.len() - 1); m.undo(r, b) }
+        if e >= 0 { return i }
+        if i >= limit { break }
+        i += char_len_at(d, i)
+    }
+    limit
+}
+
+/// Takes the next way that is left above `floor`.
+pub fn Regex.more(r: Regex, mut m: Matcher, d: [u8], search: u64, floor: u64) -> i64 {
+    loop {
+        let n: u64 = m.stack.len()
+        if n <= floor { return -1 }
+        let b: Back = m.stack[n - 1]
+        if b.slot == NOWHERE { m.stack.truncate(n - 1); return r.run(mut m, d, b.pos, search, b.pc, floor) }
+        if b.slot == A_RUN {
+            let s: u64 = back_one(d, b.pos)
+            if s.to_i64() <= b.old { s = b.old.to_u64(); m.stack.truncate(n - 1) } else { m.stack[n - 1].pos = s }
+            return r.run(mut m, d, s, search, b.pc, floor)
+        }
+        m.stack.truncate(n - 1)
+        m.undo(r, b)
+    }
+}
+
+/// Puts what the character at `at` folds to, and goes on to the next. A character that crosses `end` is read as if it
+/// were over there, as Oniguruma does.
+priv fn fold_at(d: [u8], mut at: u64, end: u64, mut out: std.bytes.Bytes) {
+    let size: u64 = std.num.min(char_len_at(d, at), d.len - at)
+    let c: u32 = 0
+    if at + size <= end { c = char_at(d, at) } else {
+        let have: u64 = end - at
+        c = d[at].to_u32()
+        if have > 1 { c &= (1u32 << (7 - have).to_u32()) - 1; for k in 1..have { c = (c << 6) | (d[at + k] & 0x3f).to_u32() } }
+    }
+    let f: [u32; 3] = folded(c)
+    if f[0] == 0 { out.push_bytes(d[at..at + size]) } else { for x in f { if x != 0 { out.push_scalar(x) } } }
+    at += size
+}
+
+/// Where the text ends that is `part` but for case. Both have to hold it in the same number of bytes, or nearly:
+/// only the last character may go beyond.
+priv fn same_folded(d: [u8], part: [u8], from: u64) -> Option<u64> {
+    let end: u64 = from + part.len
+    let s: u64 = from
+    let i: u64 = 0
+    while i < part.len {
+        let a: std.bytes.Bytes = std.bytes.Bytes.new()
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        fold_at(part, mut i, part.len, mut a)
+        fold_at(d, mut s, end, mut b)
+        if !std.bytes.eq(a.view_of(), b.view_of()) { return .None }
+        if s >= end { if i < part.len { return .None }; break }
+    }
+    .Some(s)
+}
+
+/// Looks for a match from `start` on. The groups are in `into` then, begin and end of each, -1 for none.
+/// Answers whether there is one, or a message.
+pub fn Regex.search(r: Regex, mut m: Matcher, d: [u8], start: u64, mut into: Vec<i64>) -> bool fails { BadPattern } {
+    let s: u64 = start
+    let best: i64 = -1
+    m.counts.clear()
+    for _ in r.callouts { m.counts.push((0, 0)) }
+    m.attempt = 0
+    loop {
+        if r.choosy { while s < d.len && !r.first[d[s].to_u64()] { s += 1 }; if s >= d.len { break } }
+        m.slots.clear()
+        for _ in 0..r.slots.to_u64() { m.slots.push(-1) }
+        m.slots[S_KEEP] = s.to_i64()
+        m.slots[S_FRAME] = 0
+        m.slots[S_LIMIT] = d.len.to_i64()
+        for i in S_GROUPS + (r.groups.to_u64() + 1) * 2..r.slots.to_u64() { m.slots[i] = 0 }
+        m.stack.clear()
+        m.frames.clear()
+        m.tries = 0
+        m.attempt += 1
+        let e: i64 = r.run(mut m, d, s, start, 0, 0)
+        loop {
+            if e == -2 { fail BadPattern { msg: "retry-limit-in-match over" } }
+            if e == -4 || (e < -1_000 && r.hopeless(d, s)) { return best >= 0 }
+            if e < -1_000 { fail BadPattern { msg: error_text(e + 1_000) } }
+            if e < 0 { break }
+            if !(r.not_empty && e == s.to_i64()) {
+                let n: i64 = e - s.to_i64()
+                if !r.longest || n > best {
+                    best = n
+                    into.clear()
+                    into.push(m.slots[S_KEEP])
+                    into.push(e)
+                    for g in 1..r.groups.to_u64() + 1 {
+                        let a: i64 = m.slots[S_GROUPS + g * 2]
+                        let b: i64 = m.slots[S_GROUPS + g * 2 + 1]
+                        if b < 0 || a < 0 { into.push(-1); into.push(-1) } else { into.push(a); into.push(b) }
+                    }
+                }
+                if !r.longest { return true }
+            }
+            e = r.more(mut m, d, start, 0)
+        }
+        if s >= d.len { break }
+        s += char_len_at(d, s)
+    }
+    best >= 0
+}
+
+// Where one character as people see it ends (UAX 29).
+
+priv const G_CR: u8 = 1
+priv const G_CONTROL: u8 = 2
+priv const G_EXTEND: u8 = 3
+priv const G_L: u8 = 4
+priv const G_LF: u8 = 5
+priv const G_LV: u8 = 6
+priv const G_LVT: u8 = 7
+priv const G_PREPEND: u8 = 8
+priv const G_FLAG: u8 = 9
+priv const G_SPACING: u8 = 10
+priv const G_T: u8 = 11
+priv const G_V: u8 = 12
+priv const G_JOINER: u8 = 13
+priv const C_PICTURE: u64 = 81
+
+priv fn segment_kind(c: u32) -> u8 {
+    let at: u64 = 0
+    let b: u32 = 0
+    while at < SEGMENTS.len() {
+        let a: u32 = b + packed(SEGMENTS, mut at)
+        b = a + packed(SEGMENTS, mut at)
+        let k: u8 = SEGMENTS[at]
+        at += 1
+        if c < a { return 0 }
+        if c <= b { return k }
+    }
+    0
+}
+
+priv fn segment_edge(d: [u8], s: u64) -> bool {
+    if s == 0 || s == d.len { return true }
+    let p: u64 = back_one(d, s)
+    let a: u8 = segment_kind(char_at(d, p))
+    let b: u8 = segment_kind(char_at(d, s))
+    if a == G_CR && b == G_LF { return false }
+    if a == G_CR || a == G_LF || a == G_CONTROL || b == G_CR || b == G_LF || b == G_CONTROL { return true }
+    if a == G_L && (b == G_L || b == G_V || b == G_LV || b == G_LVT) { return false }
+    if (a == G_LV || a == G_V) && (b == G_V || b == G_T) { return false }
+    if (a == G_LVT || a == G_T) && b == G_T { return false }
+    if b == G_EXTEND || b == G_JOINER || b == G_SPACING || a == G_PREPEND { return false }
+    if a == G_JOINER && in_class(C_PICTURE, char_at(d, s)) {
+        while p > 0 {
+            p = back_one(d, p)
+            let c: u32 = char_at(d, p)
+            if in_class(C_PICTURE, c) { return false }
+            if segment_kind(c) != G_EXTEND { break }
+        }
+        return true
+    }
+    if a == G_FLAG && b == G_FLAG {
+        let n: u64 = 0
+        while p > 0 { p = back_one(d, p); if segment_kind(char_at(d, p)) != G_FLAG { break }; n += 1 }
+        return n % 2 == 1
+    }
+    true
+}

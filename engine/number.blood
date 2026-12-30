@@ -1,0 +1,300 @@
+/// Numbers as jq 1.7.1 reads and prints them. One that was read keeps its decimal value until something is
+/// worked out with it: `1.000` stays `1.000` and `100000000000000000001` keeps its last digit.
+namespace engine
+
+/// The largest exponent that a decimal number can have, and the smallest that its last digit can have.
+priv const TOP_EXPONENT: i64 = 999_999_999
+priv const LAST_EXPONENT: i64 = -1_147_483_646
+
+/// A decimal number: `digits` without zeros in front, times ten to the `exp`.
+priv struct Decimal { neg: bool, inf: bool = false, digits: Vec<u8>, exp: i64 }
+
+priv const TENS: [f64; 23] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+@inline
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The number that `tok` is, or [[NONE]] when it is none.
+pub fn Heap.number(mut h: Heap, tok: [u8]) -> V {
+    // Up to 15 digits are the same as a double and as a decimal number, if they also print the same.
+    let i: u64 = 0
+    let neg: bool = tok.len > 0 && tok[0] == '-'
+    if neg { i = 1 }
+    let from: u64 = i
+    let m: u64 = 0
+    while i < tok.len && i - from < 15 && is_digit(tok[i]) { m = m * 10 + (tok[i] - '0').to_u64(); i += 1 }
+    if i > from {
+        if i == tok.len {
+            h.serial = h.serial.wrapping_add(1)
+            let x: f64 = m.to_f64()
+            return V { kind: NUMBER, form: READ, off: 0, len: h.serial, bits: (if neg { -x } else { x }).to_bits() }
+        }
+        if tok[i] == '.' && i + 1 < tok.len && tok.len - from <= 16 && tok[tok.len - 1] != '0' {
+            let point: u64 = i
+            i += 1
+            while i < tok.len && is_digit(tok[i]) { m = m * 10 + (tok[i] - '0').to_u64(); i += 1 }
+            let x: f64 = m.to_f64() / TENS[tok.len - point - 1]
+            if i == tok.len && x >= 0.0001 {
+                h.serial = h.serial.wrapping_add(1)
+                return V { kind: NUMBER, form: READ, off: 0, len: h.serial, bits: (if neg { -x } else { x }).to_bits() }
+            }
+        }
+    }
+    h.exact(tok)
+}
+
+priv fn same_letters(d: [u8], low: str) -> bool { d.len == low.len() && std.bytes.eq_ignore_ascii_case(d, 0, d.len, low) }
+
+@inline(never)
+pub fn Heap.exact(mut h: Heap, all: [u8]) -> V {
+    let tok: [u8] = all[0..std.bytes.find_byte(all, 0, all.len, 0)]
+    let i: u64 = 0
+    let neg: bool = false
+    if tok.len > 0 && (tok[0] == '-' || tok[0] == '+') { neg = tok[0] == '-'; i = 1 }
+    let d: Decimal = Decimal { neg, digits: [], exp: 0 }
+    let any: bool = false
+    let frac: i64 = 0
+    let point: bool = false
+    let start: u64 = i
+    while i < tok.len {
+        let c: u8 = tok[i]
+        if c == '.' && !point { point = true; i += 1; continue }
+        if !is_digit(c) { break }
+        any = true
+        if point { frac += 1 }
+        if c != '0' || d.digits.len() > 0 { d.digits.push(c) }
+        i += 1
+    }
+    if !any {
+        if i > start { return NONE }
+        let rest: [u8] = tok[i..tok.len]
+        if same_letters(rest, "inf") || same_letters(rest, "infinity") { d.inf = true; return h.decimal(d) }
+        // `nan`, or `snan`, with zeros behind it at most.
+        let k: u64 = if rest.len > 0 && (rest[0] == 's' || rest[0] == 'S') { 1 } else { 0 }
+        if rest.len < k + 3 || !same_letters(rest[k..k + 3], "nan") { return NONE }
+        for c in rest[k + 3..rest.len] { if c != '0' { return NONE } }
+        return num(std.f64.NAN)
+    }
+    if i < tok.len {
+        if tok[i] != 'e' && tok[i] != 'E' { return NONE }
+        i += 1
+        let down: bool = false
+        if i < tok.len && (tok[i] == '-' || tok[i] == '+') { down = tok[i] == '-'; i += 1 }
+        if i >= tok.len { return NONE }
+        while i + 1 < tok.len && tok[i] == '0' { i += 1 }
+        let first: u64 = i
+        let e: i64 = 0
+        while i < tok.len && is_digit(tok[i]) { if i - first < 11 { e = e * 10 + (tok[i] - '0').to_i64() }; i += 1 }
+        if i < tok.len { return NONE }
+        if i - first > 10 || (i - first == 10 && tok[first] > '1') { e = TOP_EXPONENT * 2 }
+        d.exp = if down { -e } else { e }
+    }
+    d.exp -= frac
+    if d.digits.len() == 0 {
+        d.digits.push('0')
+        d.exp = std.num.clamp(d.exp, LAST_EXPONENT, TOP_EXPONENT)
+    } else if d.exp + d.digits.len().to_i64() - 1 > TOP_EXPONENT {
+        d.inf = true
+    } else if d.exp < LAST_EXPONENT {
+        d.digits = ['0']
+        d.exp = LAST_EXPONENT
+    }
+    h.decimal(d)
+}
+
+pub fn Heap.decimal(mut h: Heap, d: Decimal) -> V {
+    let text: str = decimal_text(d)
+    let num: f64 = decimal_f64(d)
+    let id: u64 = 0
+    let n: u64 = h.free_decs.len()
+    if n > 0 {
+        id = h.free_decs[n - 1].to_u64()
+        h.free_decs.truncate(n - 1)
+        h.decs[id] = Dec { text: move text, num, rc: 1 }
+    } else {
+        id = h.decs.len()
+        h.decs.push(Dec { text: move text, num, rc: 1 })
+    }
+    V { kind: NUMBER, form: EXACT, off: 0, len: 0, bits: id }
+}
+
+priv fn decimal_text(d: Decimal) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if d.neg { out.push_byte('-') }
+    if d.inf { out.push_str("Infinity"); return utf8_of(out.view_of()) }
+    let n: i64 = d.digits.len().to_i64()
+    let ds: [u8] = d.digits
+    let high: i64 = d.exp + n - 1
+    if d.exp <= 0 && high >= -6 {
+        if d.exp == 0 { out.push_bytes(ds) }
+        else if n + d.exp > 0 {
+            let whole: u64 = (n + d.exp).to_u64()
+            out.push_bytes(ds[0..whole]); out.push_byte('.'); out.push_bytes(ds[whole..ds.len])
+        } else {
+            out.push_str("0.")
+            for _ in 0..(-(n + d.exp)).to_u64() { out.push_byte('0') }
+            out.push_bytes(ds)
+        }
+    } else {
+        out.push_byte(ds[0])
+        if n > 1 { out.push_byte('.'); out.push_bytes(ds[1..ds.len]) }
+        if high != 0 {
+            out.push_byte('E')
+            if high > 0 { out.push_byte('+') }
+            out.push_i64(high)
+        }
+    }
+    utf8_of(out.view_of())
+}
+
+/// The double for it. jq rounds to 17 digits first, half to even, and then to a double.
+priv fn decimal_f64(d: Decimal) -> f64 {
+    let x: f64 = decimal_size(d)
+    if d.neg { -x } else { x }
+}
+
+priv fn decimal_size(d: Decimal) -> f64 {
+    if d.inf { return std.f64.INFINITY }
+    let n: u64 = d.digits.len()
+    let kept: Vec<u8> = []
+    let exp: i64 = d.exp
+    if n <= 17 { for c in d.digits { kept.push(c) } } else {
+        for c in d.digits.view_of()[0..17] { kept.push(c) }
+        exp += (n - 17).to_i64()
+        let up: bool = d.digits[17] > '5'
+        if d.digits[17] == '5' {
+            up = (d.digits[16] - '0') % 2 == 1
+            for c in d.digits.view_of()[18..n] { if c != '0' { up = true; break } }
+        }
+        if up {
+            let i: u64 = 17
+            while i > 0 && kept[i - 1] == '9' { kept[i - 1] = '0'; i -= 1 }
+            if i > 0 { kept[i - 1] += 1 } else { kept = ['1']; exp += 17 }
+        }
+    }
+    if kept[0] == '0' { return 0.0 }
+    let high: i64 = exp + kept.len().to_i64() - 1
+    if high > 308 { return std.f64.INFINITY }
+    if high < -330 { return 0.0 }
+    let s: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.push_bytes(kept.view_of())
+    s.push_byte('e')
+    s.push_i64(exp)
+    std.num.parse_f64_bytes(s.view_of()) ?? std.f64.INFINITY
+}
+
+/// Takes a canonical text apart again.
+priv fn decimal_of(text: str) -> Decimal {
+    let t: [u8] = text
+    let d: Decimal = Decimal { neg: t[0] == '-', digits: [], exp: 0 }
+    let i: u64 = if d.neg { 1 } else { 0 }
+    if t[i] == 'I' { d.inf = true; return move d }
+    let point: bool = false
+    while i < t.len {
+        let c: u8 = t[i]
+        if c == 'E' || c == 'e' {
+            i += 1
+            let down: bool = t[i] == '-'
+            i += 1
+            let e: i64 = 0
+            while i < t.len { e = e * 10 + (t[i] - '0').to_i64(); i += 1 }
+            d.exp += if down { -e } else { e }
+            break
+        }
+        if c == '.' { point = true } else {
+            if point { d.exp -= 1 }
+            if c != '0' || d.digits.len() > 0 { d.digits.push(c) }
+        }
+        i += 1
+    }
+    move d
+}
+
+priv fn cmp_decimals(ta: str, tb: str) -> i64 {
+    let a: Decimal = decimal_of(ta)
+    let b: Decimal = decimal_of(tb)
+    let sa: i64 = if !a.inf && a.digits.len() == 0 { 0 } else if a.neg { -1 } else { 1 }
+    let sb: i64 = if !b.inf && b.digits.len() == 0 { 0 } else if b.neg { -1 } else { 1 }
+    if sa != sb { return if sa < sb { -1 } else { 1 } }
+    if sa == 0 { return 0 }
+    if a.inf || b.inf { return if a.inf && b.inf { 0 } else if a.inf { sa } else { -sa } }
+    let ha: i64 = a.exp + a.digits.len().to_i64()
+    let hb: i64 = b.exp + b.digits.len().to_i64()
+    if ha != hb { return if ha < hb { -sa } else { sa } }
+    for i in 0..std.num.max(a.digits.len(), b.digits.len()) {
+        let x: u8 = if i < a.digits.len() { a.digits[i] } else { '0' }
+        let y: u8 = if i < b.digits.len() { b.digits[i] } else { '0' }
+        if x != y { return if x < y { -sa } else { sa } }
+    }
+    0
+}
+
+/// A double as jq prints one: the shortest digits that lead back to it, at most 17 of them.
+pub fn push_double(mut out: std.bytes.Bytes, given: f64) {
+    if given.is_nan() { out.push_str("null"); return }
+    let x: f64 = if given > std.f64.MAX { std.f64.MAX } else if given < std.f64.MIN { std.f64.MIN } else { given }
+    if x.to_bits() >> 63 == 1 { out.push_byte('-') }
+    let a: f64 = std.f64.from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffff)
+    if a < 1e15 && a.trunc() == a { out.push_u64(a.to_u64()); return }
+    let s: str = ""
+    s.push_f64_shortest(a)
+    let digits: [u8; 40] = [0u8; 40]
+    let n: u64 = 0
+    // How many digits stand before the point.
+    let before: i64 = 0
+    let point: bool = false
+    let t: [u8] = s
+    let i: u64 = 0
+    while i < t.len {
+        let c: u8 = t[i]
+        if c == 'e' || c == 'E' {
+            i += 1
+            let down: bool = t[i] == '-'
+            if t[i] == '-' || t[i] == '+' { i += 1 }
+            let e: i64 = 0
+            while i < t.len { e = e * 10 + (t[i] - '0').to_i64(); i += 1 }
+            before += if down { -e } else { e }
+            break
+        }
+        if c == '.' { point = true } else {
+            if c == '0' && n == 0 { if point { before -= 1 } } else {
+                if n < 40 { digits[n] = c; n += 1 }
+                if !point { before += 1 }
+            }
+        }
+        i += 1
+    }
+    while n > 1 && digits[n - 1] == '0' { n -= 1 }
+    if before <= -4 || before > n.to_i64() + 15 {
+        out.push_byte(digits[0])
+        if n > 1 { out.push_byte('.'); out.push_bytes(digits[1..n]) }
+        out.push_byte('e')
+        let e: i64 = before - 1
+        out.push_byte(if e < 0 { '-' } else { '+' })
+        let size: u64 = (if e < 0 { -e } else { e }).to_u64()
+        if size < 10 { out.push_byte('0') }
+        out.push_u64(size)
+    } else if before <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-before).to_u64() { out.push_byte('0') }
+        out.push_bytes(digits[0..n])
+    } else {
+        let whole: u64 = before.to_u64()
+        if whole >= n {
+            out.push_bytes(digits[0..n])
+            for _ in n..whole { out.push_byte('0') }
+        } else {
+            out.push_bytes(digits[0..whole]); out.push_byte('.'); out.push_bytes(digits[whole..n])
+        }
+    }
+}
+
+pub fn Heap.push_number(h: Heap, mut out: std.bytes.Bytes, v: V) {
+    if v.form == EXACT {
+        let d: Dec = h.decs[v.bits]
+        if !d.text.ends_with("y") { out.push_str(d.text); return }
+        push_double(mut out, d.num)
+        return
+    }
+    push_double(mut out, std.f64.from_bits(v.bits))
+}

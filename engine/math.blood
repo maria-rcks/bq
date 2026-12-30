@@ -1,0 +1,191 @@
+/// The functions of mathematics for which glibc gives the nearest double nearly always, while musl is off by one
+/// more often: worked out with twice the digits and rounded once.
+namespace engine
+
+/// A number as the sum of two doubles, about 106 bits.
+@derive(Copy)
+priv struct Dd { hi: f64, lo: f64 }
+
+priv const HALF_PI: Dd = Dd { hi: std.f64.from_bits(0x3ff921fb54442d18), lo: std.f64.from_bits(0x3c91a62633145c07) }
+priv const LN10: Dd = Dd { hi: std.f64.from_bits(0x40026bb1bbb55516), lo: std.f64.from_bits(0xbcaf48ad494ea3e9) }
+priv const LN2: Dd = Dd { hi: std.f64.from_bits(0x3fe62e42fefa39ef), lo: std.f64.from_bits(0x3c7abc9e3b39803f) }
+priv const LOG2_10: f64 = std.f64.from_bits(0x400a934f0979a371)
+/// 2/pi, the first 1,280 bits behind the point.
+priv const TWO_OVER_PI: [u32; 40] = [
+    0xa2f9836e, 0x4e441529, 0xfc2757d1, 0xf534ddc0, 0xdb629599, 0x3c439041, 0xfe5163ab, 0xdebbc561,
+    0xb7246e3a, 0x424dd2e0, 0x06492eea, 0x09d1921c, 0xfe1deb1c, 0xb129a73e, 0xe88235f5, 0x2ebb4484,
+    0xe99c7026, 0xb45f7e41, 0x3991d639, 0x835339f4, 0x9c845f8b, 0xbdf9283b, 0x1ff897ff, 0xde05980f,
+    0xef2f118b, 0x5a0a6d1f, 0x6d367ecf, 0x27cb09b7, 0x4f463f66, 0x9e5fea2d, 0x7527bac7, 0xebe5f17b,
+    0x3d0739f7, 0x8a5292ea, 0x6bfb5fb1, 0x1f8d5d08, 0x56033046, 0xfc7b6bab, 0xf0cfbc20, 0x9af4361d,
+]
+/// 1/n! from n = 2 on.
+priv const INVERSE: [Dd; 27] = [
+    Dd { hi: std.f64.from_bits(0x3fe0000000000000), lo: std.f64.from_bits(0x0000000000000000) },
+    Dd { hi: std.f64.from_bits(0x3fc5555555555555), lo: std.f64.from_bits(0x3c65555555555555) },
+    Dd { hi: std.f64.from_bits(0x3fa5555555555555), lo: std.f64.from_bits(0x3c45555555555555) },
+    Dd { hi: std.f64.from_bits(0x3f81111111111111), lo: std.f64.from_bits(0x3c01111111111111) },
+    Dd { hi: std.f64.from_bits(0x3f56c16c16c16c17), lo: std.f64.from_bits(0xbbef49f49f49f49f) },
+    Dd { hi: std.f64.from_bits(0x3f2a01a01a01a01a), lo: std.f64.from_bits(0x3b6a01a01a01a01a) },
+    Dd { hi: std.f64.from_bits(0x3efa01a01a01a01a), lo: std.f64.from_bits(0x3b3a01a01a01a01a) },
+    Dd { hi: std.f64.from_bits(0x3ec71de3a556c734), lo: std.f64.from_bits(0xbb6c154f8ddc6c00) },
+    Dd { hi: std.f64.from_bits(0x3e927e4fb7789f5c), lo: std.f64.from_bits(0x3b3cbbc05b4fa99a) },
+    Dd { hi: std.f64.from_bits(0x3e5ae64567f544e4), lo: std.f64.from_bits(0xbafc062e06d1f209) },
+    Dd { hi: std.f64.from_bits(0x3e21eed8eff8d898), lo: std.f64.from_bits(0xbac2aec959e14c06) },
+    Dd { hi: std.f64.from_bits(0x3de6124613a86d09), lo: std.f64.from_bits(0x3a8f28e0cc748ebe) },
+    Dd { hi: std.f64.from_bits(0x3da93974a8c07c9d), lo: std.f64.from_bits(0x3a305d6f8a2efd1f) },
+    Dd { hi: std.f64.from_bits(0x3d6ae7f3e733b81f), lo: std.f64.from_bits(0x39e1d8656b0ee8cb) },
+    Dd { hi: std.f64.from_bits(0x3d2ae7f3e733b81f), lo: std.f64.from_bits(0x39a1d8656b0ee8cb) },
+    Dd { hi: std.f64.from_bits(0x3ce952c77030ad4a), lo: std.f64.from_bits(0x398ac981465ddc6c) },
+    Dd { hi: std.f64.from_bits(0x3ca6827863b97d97), lo: std.f64.from_bits(0x394eec01221a8b0b) },
+    Dd { hi: std.f64.from_bits(0x3c62f49b46814157), lo: std.f64.from_bits(0x38f2650f61dbdcb4) },
+    Dd { hi: std.f64.from_bits(0x3c1e542ba4020225), lo: std.f64.from_bits(0x387ea72b4afe3c2f) },
+    Dd { hi: std.f64.from_bits(0x3bd71b8ef6dcf572), lo: std.f64.from_bits(0xb87d043ae40c4647) },
+    Dd { hi: std.f64.from_bits(0x3b90ce396db7f853), lo: std.f64.from_bits(0xb83aebcdbd20331c) },
+    Dd { hi: std.f64.from_bits(0x3b4761b41316381a), lo: std.f64.from_bits(0xb7d3423c7d91404f) },
+    Dd { hi: std.f64.from_bits(0x3aff2cf01972f578), lo: std.f64.from_bits(0xb789ada5fcc1ab14) },
+    Dd { hi: std.f64.from_bits(0x3ab3f3ccdd165fa9), lo: std.f64.from_bits(0xb7458ddadf344487) },
+    Dd { hi: std.f64.from_bits(0x3a688e85fc6a4e5a), lo: std.f64.from_bits(0xb7071c37ebd16540) },
+    Dd { hi: std.f64.from_bits(0x3a1d1ab1c2dccea3), lo: std.f64.from_bits(0x36a054d0c78aea14) },
+    Dd { hi: std.f64.from_bits(0x39d0a18a2635085d), lo: std.f64.from_bits(0x366b9e2e28e1aa54) },
+]
+
+@inline
+priv fn quick_sum(a: f64, b: f64) -> Dd { let s: f64 = a + b; Dd { hi: s, lo: b - (s - a) } }
+@inline
+priv fn two_sum(a: f64, b: f64) -> Dd { let s: f64 = a + b; let t: f64 = s - a; Dd { hi: s, lo: (a - (s - t)) + (b - t) } }
+@inline
+priv fn two_mul(a: f64, b: f64) -> Dd { let p: f64 = a * b; Dd { hi: p, lo: std.f64.fma(a, b, -p) } }
+
+pub fn Dd.add(a: Dd, b: Dd) -> Dd {
+    let s: Dd = two_sum(a.hi, b.hi)
+    let t: Dd = two_sum(a.lo, b.lo)
+    let u: Dd = quick_sum(s.hi, s.lo + t.hi)
+    quick_sum(u.hi, u.lo + t.lo)
+}
+pub fn Dd.neg(a: Dd) -> Dd { Dd { hi: -a.hi, lo: -a.lo } }
+pub fn Dd.sub(a: Dd, b: Dd) -> Dd { a.add(b.neg()) }
+pub fn Dd.mul(a: Dd, b: Dd) -> Dd { let p: Dd = two_mul(a.hi, b.hi); quick_sum(p.hi, p.lo + (a.hi * b.lo + a.lo * b.hi)) }
+pub fn Dd.by(a: Dd, b: f64) -> Dd { let p: Dd = two_mul(a.hi, b); quick_sum(p.hi, p.lo + a.lo * b) }
+pub fn Dd.over(a: Dd, b: Dd) -> Dd {
+    let q: f64 = a.hi / b.hi
+    let r: Dd = a.sub(b.by(q))
+    let q2: f64 = r.hi / b.hi
+    let s: Dd = r.sub(b.by(q2))
+    let t: Dd = quick_sum(q, q2)
+    t.add(Dd { hi: s.hi / b.hi, lo: 0.0 })
+}
+priv fn dd(x: f64) -> Dd { Dd { hi: x, lo: 0.0 } }
+
+/// Sine and cosine of a number up to about pi/4.
+priv fn sin_cos_near(r: Dd) -> (Dd, Dd) {
+    let q: Dd = r.mul(r).neg()
+    let s: Dd = INVERSE[25]
+    let c: Dd = INVERSE[24]
+    let n: u64 = 25
+    while n >= 3 { s = s.mul(q).add(INVERSE[n - 2]); c = c.mul(q).add(INVERSE[n - 3]); n -= 2 }
+    (r.add(s.mul(q).mul(r)), dd(1.0).add(c.mul(q)))
+}
+
+priv fn bit_at(p: [u64], i: u64) -> u64 { if i >= 288 { 0 } else { (p[i / 32] >> (i % 32)) & 1 } }
+
+/// What is left of `x` after taking away quarter turns, and how many of them there were, up to four.
+priv fn reduce_turns(x: f64) -> (Dd, u64) {
+    let a: u64 = x.to_bits() & 0x7fff_ffff_ffff_ffff
+    if a <= 0x3fe9_21fb_5444_2d18 { return (dd(x), 0) }
+    // x is m * 2^e. Only a window of 2/pi matters: what is before it makes whole turns.
+    let m: u64 = (a & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000
+    let e: i64 = (a >> 52).to_i64() - 1075
+    let skip: i64 = std.num.max(e - 3, 0)
+    let from: u64 = (skip / 32).to_u64()
+    // The product of m and seven words, low ones first.
+    let p: [u64; 9] = [0u64; 9]
+    let lo: u64 = m & 0xffff_ffff
+    let hi: u64 = m >> 32
+    for k in 0..7u64 {
+        let w: u64 = TWO_OVER_PI[from + 6 - k].to_u64()
+        p[k] += (lo * w) & 0xffff_ffff
+        p[k + 1] += ((lo * w) >> 32) + ((hi * w) & 0xffff_ffff)
+        p[k + 2] += (hi * w) >> 32
+    }
+    let carry: u64 = 0
+    for k in 0..9u64 { let v: u64 = p[k] + carry; p[k] = v & 0xffff_ffff; carry = v >> 32 }
+    // The point lies so many bits above the lowest one.
+    let point: i64 = (from.to_i64() + 7) * 32 - e
+    let turns: u64 = bit_at(p, point.to_u64()) + 2 * bit_at(p, point.to_u64() + 1)
+    // The 160 bits behind the point.
+    let up: bool = bit_at(p, point.to_u64() - 1) == 1
+    let f: Dd = dd(0.0)
+    let scale: f64 = 1.0
+    for g in 0..6u64 {
+        let part: u64 = 0
+        for j in 0..32u64 { let at: i64 = point - 1 - (g * 32 + j).to_i64(); part = part * 2 + (if at >= 0 { bit_at(p, at.to_u64()) } else { 0u64 }) }
+        if up { part = 0xffff_ffff - part }
+        scale = scale / 4294967296.0
+        f = f.add(dd(part.to_f64() * scale))
+    }
+    if up { f = f.neg(); turns = (turns + 1) % 4 }
+    let r: Dd = f.mul(HALF_PI)
+    if x < 0.0 { (r.neg(), (4 - turns) % 4) } else { (r, turns) }
+}
+
+priv fn sin_cos(x: f64) -> (Dd, Dd) {
+    let (r, n): (Dd, u64) = reduce_turns(x)
+    let (s, c): (Dd, Dd) = sin_cos_near(r)
+    if n == 0 { (s, c) } else if n == 1 { (c, s.neg()) } else if n == 2 { (s.neg(), c.neg()) } else { (c.neg(), s) }
+}
+
+pub fn exact_sin(x: f64) -> f64 { if x == 0.0 { return x }; if x.is_nan() || x.is_infinite() { return std.f64.NAN }; if tiny(x) { return x }; sin_cos(x).0.hi }
+pub fn exact_cos(x: f64) -> f64 { if x.is_nan() || x.is_infinite() { return std.f64.NAN }; sin_cos(x).1.hi }
+pub fn exact_tan(x: f64) -> f64 { if x == 0.0 { return x }; if x.is_nan() || x.is_infinite() { return std.f64.NAN }; if tiny(x) { return x }; let (s, c): (Dd, Dd) = sin_cos(x); s.over(c).hi }
+
+/// So small that the function is its argument.
+priv fn tiny(x: f64) -> bool { (x.to_bits() >> 52) & 0x7ff < 0x3e4 }
+
+/// One step from a good guess doubles its digits.
+pub fn exact_asin(x: f64, guess: f64) -> f64 {
+    if !(x > -1.0 && x < 1.0) || tiny(x) { return guess }
+    let (s, c): (Dd, Dd) = sin_cos(guess)
+    dd(guess).add(dd(x).sub(s).over(c)).hi
+}
+pub fn exact_acos(x: f64, guess: f64) -> f64 {
+    if !(x > -1.0 && x < 1.0) { return guess }
+    let (s, c): (Dd, Dd) = sin_cos(guess)
+    dd(guess).add(c.sub(dd(x)).over(s)).hi
+}
+pub fn exact_atan(x: f64, guess: f64) -> f64 {
+    if x.is_nan() || x.is_infinite() || x == 0.0 || tiny(x) || x > 1e300 || x < -1e300 { return guess }
+    let (s, c): (Dd, Dd) = sin_cos(guess)
+    dd(guess).add(c.by(x).sub(s).over(c.add(s.by(x)))).hi
+}
+pub fn exact_atan2(y: f64, x: f64, guess: f64) -> f64 needs { Libm } {
+    let ex: u64 = (x.to_bits() >> 52) & 0x7ff
+    let ey: u64 = (y.to_bits() >> 52) & 0x7ff
+    if x == 0.0 || y == 0.0 || ex == 0x7ff || ey == 0x7ff || ex == 0 || ey == 0 || ex > ey + 900 || ey > ex + 900 { return guess }
+    let k: i32 = 1023 - std.num.max(ex, ey).to_i32()
+    let a: f64 = Libm.scalbn(y, k)
+    let b: f64 = Libm.scalbn(x, k)
+    let (s, c): (Dd, Dd) = sin_cos(guess)
+    dd(guess).add(c.by(a).sub(s.by(b)).over(c.by(b).add(s.by(a)))).hi
+}
+pub fn exact_hypot(x: f64, y: f64, guess: f64) -> f64 needs { Libm } {
+    let ex: u64 = (x.to_bits() >> 52) & 0x7ff
+    let ey: u64 = (y.to_bits() >> 52) & 0x7ff
+    if ex == 0x7ff || ey == 0x7ff || ex == 0 || ey == 0 || ex > ey + 60 || ey > ex + 60 { return guess }
+    let e: i32 = std.num.max(ex, ey).to_i32() - 1023
+    let a: f64 = Libm.scalbn(x, -e)
+    let b: f64 = Libm.scalbn(y, -e)
+    let s: Dd = two_mul(a, a).add(two_mul(b, b))
+    let r: f64 = s.hi.sqrt()
+    let t: Dd = dd(r).add(s.sub(two_mul(r, r)).over(dd(r + r)))
+    Libm.scalbn(t.hi, e)
+}
+pub fn exact_exp10(x: f64, guess: f64) -> f64 needs { Libm } {
+    if x.is_nan() || x > 308.3 || x < -307.0 || x == 0.0 { return guess }
+    let n: f64 = std.f64.round_ties_even(x * LOG2_10)
+    let r: Dd = LN10.by(x).sub(LN2.by(n))
+    let s: Dd = INVERSE[24]
+    let k: u64 = 24
+    while k > 0 { k -= 1; s = s.mul(r).add(INVERSE[k]) }
+    let e: Dd = dd(1.0).add(r).add(s.mul(r).mul(r))
+    Libm.scalbn(e.hi, n.to_i32())
+}

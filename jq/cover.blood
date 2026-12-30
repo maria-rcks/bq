@@ -1,5 +1,4 @@
-/// Which calls this `jq` answers itself. It matches jq 1.7.1, as Debian builds it.
-/// Everything else becomes the original before any input is read.
+/// Which calls the fast paths answer. Everything else goes to the engine before any input is read.
 namespace jq
 
 priv fn covered(cfg: Cli) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {

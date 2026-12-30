@@ -1,0 +1,348 @@
+/// Input and output as jq does them. jq reads with `fgets` and a buffer of 4,096 bytes: a line, or 4,095 bytes
+/// of one. That shows in line numbers, in where it goes on after a mistake, and in what is left on standard
+/// input for the next program, so those pieces are kept track of here although reading goes in larger ones.
+namespace engine
+
+priv const PIECE: u64 = 4_095
+
+pub enum Mode { Values, Lines, Steps }
+
+pub struct Input {
+    files: Vec<std.bytes.Bytes>
+    next_file: u64
+    fd: i32
+    /// The name of the file that is open, `.None` before the first and after the last.
+    name: Option<std.bytes.Bytes>
+    r: Reader
+    p: Option<Stepper>
+    mode: Mode
+    pub slurp: bool
+    slurped: V
+    /// How far jq would have read, in `r.raw`, and how many lines that were.
+    taken: u64
+    lines: u64
+    /// Whether the last piece showed jq that the file is over, and whether nothing more can be read from it.
+    over: bool
+    drained: bool
+    pub failures: u64
+    used: bool
+    /// Where standard input stood at first, when it can be moved back; and how much was dropped from `r.raw` since.
+    began: Option<i64>
+    dropped: u64
+    /// Standard input is read in the pieces that jq takes, for whoever comes after.
+    sparing: bool
+    error: i32
+    /// Where the reader stood when the next value was asked for, until it is known whether jq had read all by then.
+    asked: Option<u64>
+    known: bool
+}
+
+pub fn Input.new() -> Input {
+    Input { files: [], next_file: 0, fd: -1, name: .None, r: Reader.new(), p: .None, mode: .Values, slurp: false, slurped: NONE, taken: 0, lines: 0, over: false, drained: true, failures: 0, used: false,
+        began: .None, dropped: 0, sparing: false, error: 0, asked: .None, known: false }
+}
+
+pub fn Input.add(mut n: Input, move file: std.bytes.Bytes) { n.files.push(move file) }
+pub fn Input.count(n: Input) -> u64 { n.files.len() }
+
+/// How values are read: plain ones, lines of text, or with `--stream` or `--seq`.
+pub fn Input.set_mode(mut n: Input, mut h: Heap, raw: bool, stream: bool, tells: bool, seq: bool, slurp: bool) {
+    n.slurp = slurp
+    if raw { n.mode = .Lines } else if stream || seq { n.mode = .Steps; n.p = .Some(Stepper.new(mut h, stream, tells, seq)) }
+    if slurp { n.slurped = if raw { h.text("") } else { h.array() } }
+}
+
+pub fn Input.line(mut n: Input, mut out: Out) -> u64 needs { Sys } { n.follow(mut out); n.lines }
+
+/// Opens the next file. False when there is none.
+pub fn Input.open_next(mut n: Input, mut out: Out) -> bool needs { Sys } {
+    if n.next_file >= n.files.len() { return false }
+    let f: std.bytes.Bytes = n.files[n.next_file].clone()
+    n.next_file += 1
+    n.lines = 0
+    n.over = false
+    n.used = true
+    n.taken = n.r.raw.len()
+    if std.bytes.eq(f.view_of(), "-") {
+        n.fd = 0
+        n.drained = false
+        n.began = if n.dropped == 0 && n.r.raw.len() == 0 { try { .Some(Sys.lseek(0, 0, 1)?) } catch { std.os.Errno { .. } => .None } } else { .None }
+        n.sparing = n.began is .None
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("<stdin>")
+        n.name = .Some(move b)
+        return true
+    }
+    let ok: bool = try { n.fd = Sys.open(c_path(f.view_of()).view_of(), 0o2000000)?; true } catch { std.os.Errno { code } => {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("jq: error: Could not open file ")
+        b.push_bytes(f.view_of())
+        b.push_str(": ${error_words(code)}\n")
+        out.tell(b.view_of())
+        n.failures += 1
+        false
+    } }
+    n.drained = !ok
+    if !ok { n.fd = -1; n.over = true }
+    n.name = .Some(move f)
+    true
+}
+
+/// Reads some more of the file that is open. False at its end.
+pub fn Input.more(mut n: Input, mut out: Out) -> bool needs { Sys } {
+    if n.drained { return false }
+    out.keep_up()
+    let size: u64 = if n.fd == 0 && n.sparing { 4_096 } else { 262_144 }
+    let was: u64 = n.r.raw.len()
+    n.r.raw.resize(was + size, 0)
+    let got: i64 = 0
+    loop {
+        got = try { Sys.read(n.fd, mut n.r.raw.slice_mut(was, was + size), size)? } catch { std.os.Errno { code } => { if code == 4 { continue }; n.error = code; n.failures += 1; 0 } }
+        break
+    }
+    n.r.raw.truncate(was + got.to_u64())
+    if got == 0 { n.drained = true; if n.fd > 0 { let _ = try Sys.close(n.fd) } }
+    got > 0
+}
+
+/// Where the piece ends that jq reads after `n.taken`.
+pub fn Input.piece(mut n: Input, mut out: Out) needs { Sys } {
+    let seen: u64 = n.taken
+    loop {
+        let len: u64 = n.r.raw.len()
+        let end: u64 = std.num.min(len, n.taken + PIECE)
+        let k: u64 = std.bytes.find_byte(n.r.raw.view_of(), std.num.min(seen, end), end, '\n')
+        if k < end { n.taken = k + 1; n.lines += 1; return }
+        if end == n.taken + PIECE { n.taken = end; return }
+        seen = end
+        if !n.more(mut out) { n.taken = len; n.over = true; return }
+    }
+}
+
+/// Goes on with jq's pieces until they cover all that was used.
+pub fn Input.follow(mut n: Input, mut out: Out) needs { Sys } {
+    if n.asked is .Some(at) { n.asked = .None; n.follow_to(mut out, at); n.known = n.over }
+    n.follow_to(mut out, n.place())
+}
+
+/// Where the reader is. A word ends only when jq sees what comes behind it.
+pub fn Input.place(n: Input) -> u64 { std.num.min(n.r.at + (if n.r.glued { 1u64 } else { 0u64 }), n.r.raw.len()) }
+
+pub fn Input.follow_to(mut n: Input, mut out: Out, to: u64) needs { Sys } {
+    if to > n.taken + PIECE * 2 {
+        // All lines but the last lie behind, so only that one needs to be looked at closely.
+        let d: [u8] = n.r.raw.view_range(n.taken, to)
+        if std.bytes.rfind_byte(d, '\n') is .Some(k) { n.lines += std.bytes.count_byte(d, '\n'); n.taken += k + 1 }
+    }
+    while n.taken < to { n.piece(mut out) }
+}
+
+/// Throws the rest of jq's piece away. Lines in it don't count for the reader's messages.
+pub fn Input.skip(mut n: Input, mut out: Out) needs { Sys } {
+    n.follow(mut out)
+    let rest: u64 = n.taken - n.r.at
+    n.dropped += n.taken
+    n.taken = 0
+    n.r.compact()
+    n.r.raw.consume(rest)
+}
+
+pub fn Input.compact(mut n: Input, mut out: Out) needs { Sys } {
+    if n.r.at < 65_536 && n.r.at < n.r.raw.len() { return }
+    n.follow(mut out)
+    n.taken -= n.r.at
+    n.dropped += n.r.at
+    n.r.compact()
+}
+
+/// Leaves the file as jq does when it notices that it is over.
+pub fn Input.leave(mut n: Input, mut out: Out) needs { Sys } {
+    if n.error != 0 { out.tell("jq: error: ${error_words(n.error)}\n"); n.error = 0 }
+    // A file that couldn't be opened keeps its name until there is another.
+    if n.fd == -1 { return }
+    n.name = .None
+    n.lines = 0
+    n.over = false
+}
+
+pub fn Input.value(mut n: Input, mut h: Heap, mut out: Out) -> V needs { Sys } {
+    let v: V = NONE
+    // jq has read the whole piece in which the last value ended.
+    let used_up: bool = n.place() >= n.r.raw.len()
+    n.asked = .Some(n.place())
+    loop {
+        let came: Came = n.r.step(mut h, mut v)
+        if came is .Value { n.asked = .None; if n.r.last { while !n.over { n.piece(mut out) } }; if n.slurp || n.r.at >= 65_536 { n.compact(mut out) }; return v }
+        if came is .Wrong {
+            // The rest of the piece is thrown away.
+            if !n.r.ended { n.skip(mut out) } else { n.finish(mut out, used_up) }
+            n.r.bom = if n.r.bom == 9 { 9 } else { 3 }
+            return v
+        }
+        if came is .End { n.finish(mut out, true); return NONE }
+        let had: u64 = n.r.raw.len() - n.r.at
+        n.compact(mut out)
+        // Looking for the end of jq's piece may have brought more already.
+        if n.r.raw.len() - n.r.at > had { continue }
+        if n.fd != -1 || !n.drained { if n.more(mut out) { continue } }
+        // This file is done. The next one goes on in the middle of whatever this one left open.
+        if n.name is .Some(_) { if n.next_file < n.files.len() { n.finish(mut out, false); n.leave(mut out) } }
+        if !n.open_next(mut out) { n.r.last = true } else {
+            used_up = false
+            n.asked = .None
+            n.known = false
+            if n.drained && n.next_file == n.files.len() { n.r.last = true }
+        }
+    }
+}
+
+/// jq has seen the end of all files. Asked once more, it doesn't even know the name of the last one.
+pub fn Input.finish(mut n: Input, mut out: Out, again: bool) needs { Sys } {
+    n.follow(mut out)
+    if again && n.known && n.taken >= n.r.raw.len() { if n.next_file >= n.files.len() { n.leave(mut out) }; return }
+    while !n.over { n.piece(mut out) }
+}
+
+/// One of jq's pieces: where it begins and ends, and whether it is the last.
+pub fn Input.fetch(mut n: Input, mut out: Out) -> (u64, u64, bool) needs { Sys } {
+    if n.name is .None || n.over {
+        if n.name is .Some(_) { n.leave(mut out) }
+        let _ = n.open_next(mut out)
+    }
+    if n.taken >= 65_536 { n.dropped += n.taken; n.r.raw.consume(n.taken); n.taken = 0 }
+    let from: u64 = n.taken
+    if n.name is .Some(_) { if !n.over { n.piece(mut out) } }
+    n.r.at = n.taken
+    (from, n.taken, n.next_file >= n.files.len() && (n.name is .None || n.over))
+}
+
+/// The next input, or an invalid value: with a message for a mistake, without one at the end.
+pub fn Input.next(mut n: Input, mut h: Heap, mut out: Out) -> V needs { Sys } {
+    let slurping: bool = n.slurped.kind != INVALID
+    match n.mode {
+        .Values => {
+            if !slurping { return n.value(mut h, mut out) }
+            loop {
+                let v: V = n.value(mut h, mut out)
+                if v.kind == INVALID { if v.form == WITH_MESSAGE { return v }; break }
+                n.slurped = h.append(n.slurped, v)
+                // When the last piece ends right behind a value, jq has all it wants without looking whether more is missing.
+                let glued: u64 = if n.r.glued { 1 } else { 0 }
+                if n.r.at + glued >= n.r.raw.len() && !n.more(mut out) && n.next_file >= n.files.len() {
+                    n.follow(mut out)
+                    if n.over || (n.taken < n.r.raw.len() && n.ends_open()) { while !n.over { n.piece(mut out) }; break }
+                }
+            }
+        },
+        .Lines => {
+            let v: V = NONE
+            loop {
+                let (from, to, last): (u64, u64, bool) = n.fetch(mut out)
+                if to > from {
+                    let d: [u8] = n.r.raw.view_range(from, to)
+                    if slurping { let t: V = h.text_of(d); n.slurped = h.join_texts(n.slurped, t) } else {
+                        if v.kind == INVALID { v = h.text("") }
+                        let whole: bool = d[d.len - 1] == '\n'
+                        let t: V = h.text_of(d[0..if whole { d.len - 1 } else { d.len }])
+                        v = h.join_texts(v, t)
+                        if whole { return v }
+                    }
+                }
+                if last { break }
+            }
+            if !slurping { return v }
+        },
+        .Steps => {
+            let .Some(p) = n.p.take() else { return NONE }
+            let v: V = NONE
+            let last: bool = false
+            loop {
+                if p.left() == 0 {
+                    let (from, to, l): (u64, u64, bool) = n.fetch(mut out)
+                    last = l
+                    p.feed(n.r.raw.view_range(from, to), !l)
+                }
+                v = p.take(mut h)
+                if slurping {
+                    let has_more: bool = p.left() > 0
+                    if v.kind != INVALID { n.slurped = h.append(n.slurped, v); v = NONE } else if v.form == WITH_MESSAGE { break }
+                    if last && !has_more { break }
+                    continue
+                }
+                if v.kind != INVALID || v.form == WITH_MESSAGE || last { break }
+            }
+            n.p = .Some(move p)
+            if !slurping || has_msg(v) { return v }
+        },
+    }
+    let all: V = n.slurped
+    n.slurped = NONE
+    all
+}
+
+/// Whether what is left of the file is one last piece without an end of line.
+pub fn Input.ends_open(n: Input) -> bool { let d: [u8] = n.r.raw.view_range(n.taken, n.r.raw.len()); d.len < PIECE && std.bytes.find_byte(d, 0, d.len, '\n') == d.len }
+
+/// Leaves standard input where jq would, for the next program.
+pub fn Input.give_back(mut n: Input, mut out: Out) needs { Sys } {
+    if n.fd != 0 { return }
+    if n.began is .Some(b) { n.follow(mut out); let _ = try Sys.lseek(0, b + (n.dropped + n.taken).to_i64(), 0) }
+}
+
+pub fn Vm.input_name(mut m: Vm) -> V { match m.input.name { .Some(b) => { let c: std.bytes.Bytes = b.clone(); m.h.text_of(c.view_of()) }, .None => NIL } }
+
+pub fn Vm.read_value(mut m: Vm) -> V needs { Sys } { m.input.next(mut m.h, mut m.out) }
+
+/// `<stdin>:3`, as errors name the place.
+pub fn Input.position(mut n: Input, mut out: Out) -> std.bytes.Bytes needs { Sys } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    n.follow(mut out)
+    if n.name is .Some(f) { b.push_bytes(f.view_of()); b.push_byte(':'); b.push_u64(n.lines) } else { b.push_str("<unknown>") }
+    b
+}
+
+/// Standard output with C's buffer of 4,096 bytes: what is in it still comes after a message that is written
+/// in the meantime, when both go to the same place.
+pub struct Out { pub buf: std.bytes.Bytes, sent: u64, lines: bool, error: i32 }
+
+pub fn Out.new(terminal: bool) -> Out { Out { buf: std.bytes.Bytes.new(), sent: 0, lines: terminal, error: 0 } }
+
+priv fn write_all(fd: i32, given: [u8]) -> i32 needs { Sys } {
+    let d: [u8] = given
+    while d.len > 0 {
+        let n: i64 = try { Sys.write(fd, d, d.len)? } catch { std.os.Errno { code } => { if code == 4 { 0 } else { return code } } }
+        d = d[n.to_u64()..d.len]
+    }
+    0
+}
+
+pub fn Out.send(mut o: Out, n: u64) needs { Sys } {
+    if n == 0 { return }
+    if o.error == 0 { o.error = write_all(1, o.buf.view_range(0, n)) }
+    o.sent += n
+    o.buf.consume(n)
+}
+
+/// Writes what jq would have written by now.
+pub fn Out.keep_up(mut o: Out) needs { Sys } {
+    let n: u64 = o.buf.len()
+    if n == 0 { return }
+    if o.lines { o.send(n); return }
+    let all: u64 = o.sent + n
+    let due: u64 = (all - 1) / 4_096 * 4_096
+    if due > o.sent { o.send(due - o.sent) }
+}
+
+@inline
+pub fn Out.written(mut o: Out) needs { Sys } { if o.buf.len() >= 65_536 || o.lines { o.keep_up() } }
+pub fn Out.flush(mut o: Out) needs { Sys } { let n: u64 = o.buf.len(); o.send(n) }
+
+/// Writes to standard error at once.
+pub fn Out.tell(mut o: Out, d: [u8]) needs { Sys } { o.keep_up(); let _ = write_all(2, d) }
+
+/// The error that writing came to, or 0. Everything is written then.
+pub fn Out.close(mut o: Out) -> i32 needs { Sys } {
+    o.flush()
+    if o.error == 0 { try { let _ = Sys.close(1)? } catch { std.os.Errno { code } => { o.error = code } } }
+    o.error
+}

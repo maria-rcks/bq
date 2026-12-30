@@ -1,0 +1,860 @@
+/// Runs the code of `compile.blood`, with the instructions of jq's `src/execute.c` (MIT): a filter gives one
+/// value at a time, and goes back to its last fork for the next. Values, frames and forks each have a stack.
+/// What lies below a fork stays until it is taken, even when it was used in the meantime.
+namespace engine
+
+@derive(Copy)
+priv struct Cell { v: V, next: u32 }
+
+@derive(Copy)
+priv struct Call { func: u32, env: u32, back: u32, ret: u32, data: u32, base: u32 }
+
+@derive(Copy)
+priv struct Fork { data: u32, frame: u32, path_len: u32, nest: u32, at: V, pc: u32, cells: u32, calls: u32, vars: u32 }
+
+/// A closure in place of a value: which function, and in which frame it was made.
+priv const CLOSURE: u8 = 9
+
+pub struct Vm {
+    pub h: Heap
+    pub c: Code
+    cells: Vec<Cell>
+    top: u32
+    calls: Vec<Call>
+    frame: u32
+    vars: Vec<V>
+    forks: Vec<Fork>
+    path: V
+    at: V
+    nest: u32
+    pub error: V
+    fresh: bool
+    labels: u64
+    pub halted: bool
+    pub exit_code: V
+    pub exit_msg: V
+    pub input: Input
+    pub out: Out
+    pub zone: Zone
+    regexes: Vec<(str, u8, Regex)>
+    matcher: Matcher
+    pub env: Vec<(V, V)>
+    pub origin: V
+    pub program_origin: V
+    pub libraries: V
+    pub style: Style
+}
+
+pub fn Vm.new(move h: Heap, move c: Code, move input: Input, move out: Out) -> Vm {
+    Vm { h, c, cells: [], top: 0, calls: [], frame: 0, vars: [], forks: [], path: NIL, at: NIL, nest: 0, error: NIL, fresh: true, labels: 0, halted: false, exit_code: NONE, exit_msg: NONE,
+        input, out, zone: Zone.new(), regexes: [], matcher: Matcher.new(), env: [], origin: NIL, program_origin: NIL, libraries: NIL, style: Style {} }
+}
+
+@inline
+pub fn Vm.push(mut m: Vm, v: V) {
+    m.cells.push(Cell { v, next: m.top })
+    m.top = m.cells.len().to_u32() - 1
+}
+
+/// How much of the values belongs to the last fork.
+@inline
+pub fn Vm.floor(m: Vm) -> u32 { let n: u64 = m.forks.len(); if n == 0 { 1 } else { m.forks[n - 1].cells } }
+
+@inline
+pub fn Vm.pop(mut m: Vm) -> V {
+    let t: u64 = m.top.to_u64()
+    let c: Cell = m.cells[t]
+    m.top = c.next
+    if t + 1 == m.cells.len() && t >= m.floor() { m.cells.truncate(t); return c.v }
+    m.h.keep(c.v)
+}
+
+/// As [[Vm.pop]], but leaves nothing behind where the value stays below a fork.
+@inline
+pub fn Vm.pop_away(mut m: Vm) -> V {
+    let t: u64 = m.top.to_u64()
+    let c: Cell = m.cells[t]
+    m.top = c.next
+    if t + 1 == m.cells.len() && t >= m.floor() { m.cells.truncate(t) } else { m.cells[t].v = NIL }
+    c.v
+}
+
+@inline
+pub fn Vm.level(m: Vm, n: u32) -> u32 {
+    let f: u32 = m.frame
+    for _ in 0..n { f = m.calls[f.to_u64()].env }
+    f
+}
+
+@inline
+pub fn Vm.var(m: Vm, level: u32, i: u32) -> u64 {
+    let f: Call = m.calls[m.level(level).to_u64()]
+    f.base.to_u64() + m.c.funcs[f.func.to_u64()].takes.to_u64() + i.to_u64()
+}
+
+@inline
+pub fn Vm.closure(m: Vm, level: u32, i: u32) -> V {
+    let f: u32 = m.level(level)
+    let c: Call = m.calls[f.to_u64()]
+    if i & NEW_CLOSURE != 0 { return V { kind: 0, form: CLOSURE, off: 0, len: m.c.funcs[c.func.to_u64()].subs[(i & ~NEW_CLOSURE).to_u64()], bits: f.to_u64() } }
+    m.vars[c.base.to_u64() + i.to_u64()]
+}
+
+pub fn Vm.enter(mut m: Vm, func: V, args: u64, count: u64, ret: u32, data: u32) {
+    let base: u32 = m.vars.len().to_u32()
+    for i in 0..count { let c: V = m.closure(m.c.words[args + i * 2], m.c.words[args + i * 2 + 1]); m.vars.push(c) }
+    for _ in 0..m.c.funcs[func.len.to_u64()].locals { m.vars.push(NONE) }
+    m.calls.push(Call { func: func.len, env: func.bits.to_u32(), back: m.frame, ret, data, base })
+    m.frame = m.calls.len().to_u32() - 1
+}
+
+/// Leaves the running function. Its frame goes too, unless a fork may come back to it.
+pub fn Vm.leave(mut m: Vm) {
+    let f: u64 = m.frame.to_u64()
+    let c: Call = m.calls[f]
+    m.frame = c.back
+    let n: u64 = m.forks.len()
+    if f + 1 == m.calls.len() && (n == 0 || f >= m.forks[n - 1].calls.to_u64()) {
+        m.drop_vars(c.base.to_u64())
+        m.calls.truncate(f)
+    }
+}
+
+@inline
+pub fn Vm.drop_vars(mut m: Vm, to: u64) {
+    let i: u64 = m.vars.len()
+    while i > to { i -= 1; let v: V = m.vars[i]; if v.form != CLOSURE { m.h.drop(v) } }
+    m.vars.truncate(to)
+}
+
+@inline
+pub fn Vm.save(mut m: Vm, pc: u64, data: u32, frame: u32) {
+    let path_len: u32 = if m.path.kind == ARRAY { m.path.len } else { 0 }
+    let at: V = m.h.keep(m.at)
+    m.forks.push(Fork { data: m.top, frame: m.frame, path_len, nest: m.nest, at, pc: pc.to_u32(), cells: m.cells.len().to_u32(), calls: m.calls.len().to_u32(), vars: m.vars.len().to_u32() })
+    m.top = data
+    m.frame = frame
+}
+
+@inline
+pub fn Vm.fork(mut m: Vm, pc: u64) { m.save(pc, m.top, m.frame) }
+
+/// Goes back to the last fork. Answers where it goes on, or [[NOWHERE]] when there is none.
+pub fn Vm.restore(mut m: Vm) -> u32 {
+    let n: u64 = m.forks.len()
+    if n == 0 { m.clear_to(1, 1, 0); return NOWHERE }
+    let f: Fork = m.forks[n - 1]
+    m.clear_to(f.cells.to_u64(), f.calls.to_u64(), f.vars.to_u64())
+    m.top = f.data
+    m.frame = f.frame
+    if m.path.kind == ARRAY { m.path = m.h.slice(m.path, 0, f.path_len.to_u64()) }
+    m.h.drop(m.at)
+    m.at = f.at
+    m.nest = f.nest
+    m.forks.truncate(n - 1)
+    f.pc
+}
+
+@inline
+pub fn Vm.clear_to(mut m: Vm, cells: u64, calls: u64, vars: u64) {
+    let i: u64 = m.cells.len()
+    if i > cells {
+        while i > cells { i -= 1; let v: V = m.cells[i].v; m.h.drop(v) }
+        m.cells.truncate(cells)
+    }
+    if m.vars.len() > vars { m.drop_vars(vars) }
+    if m.calls.len() > calls { m.calls.truncate(calls) }
+}
+
+/// Whether `v` is still the value that the path leads to.
+@inline
+pub fn Vm.intact(m: Vm, v: V) -> bool { m.nest != 0 || m.path.kind != ARRAY || identical(v, m.at) }
+
+@inline
+pub fn Vm.step(mut m: Vm, key: V, v: V) {
+    if m.nest == 0 && m.path.kind == ARRAY {
+        m.path = m.h.append(m.path, key)
+        m.h.drop(m.at)
+        m.at = m.h.keep(v)
+    } else { m.h.drop(key) }
+}
+
+pub fn Vm.fail(mut m: Vm, e: V) { m.h.drop(m.error); m.error = e }
+
+pub fn Vm.not_a_path(mut m: Vm, what: str, key: V, v: V) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Invalid path expression ")
+    b.push_str(what)
+    if key.kind != INVALID { m.h.push_short(mut b, key, 15); b.push_str(" of ") }
+    m.h.push_short(mut b, v, 30)
+    m.h.drop(key)
+    m.h.drop(v)
+    let e: V = m.h.fail_bytes(b)
+    m.fail(e)
+}
+
+/// Begins with `input`.
+pub fn Vm.start(mut m: Vm, input: V) {
+    while m.forks.len() > 0 { let _ = m.restore() }
+    if m.cells.is_empty() { m.cells.push(Cell { v: NIL, next: 0 }); m.calls.push(Call { func: 0, env: 0, back: 0, ret: NOWHERE, data: 0, base: 0 }) }
+    m.clear_to(1, 1, 0)
+    m.top = 0
+    m.frame = 0
+    m.fail(NIL)
+    m.h.drop(m.path)
+    m.path = NIL
+    m.h.drop(m.at)
+    m.at = NIL
+    m.nest = 0
+    m.halted = false
+    m.enter(V { kind: 0, form: CLOSURE, off: 0, len: 0, bits: 0 }, 0, 0, NOWHERE, 0)
+    m.push(input)
+    m.fork(m.c.funcs[0].start)
+    m.fresh = true
+}
+
+/// The next value, or an invalid one: with a message for an error, without when there are no more.
+pub fn Vm.next(mut m: Vm) -> V needs { Sys, Libm, std.sys.Env } {
+    let pc: u64 = m.restore().to_u64()
+    let back: bool = !m.fresh
+    m.fresh = false
+    loop {
+        if m.halted { return NONE }
+        let op: u8 = m.c.words[pc].to_u8()
+        let raising: bool = back && m.error.kind == INVALID
+        let ok: bool = true
+        if back && op != EACH && op != EACH_OPT && op != RANGE {
+            back = false
+            // What a fork does when its first way is through.
+            ok = false
+            if op == FORK { if !raising { pc += 2 + m.c.words[pc + 1].to_u64(); continue } }
+            else if op == STOREVN {
+                let k: u64 = m.var(m.c.words[pc + 1], m.c.words[pc + 2])
+                m.h.drop(m.vars[k])
+                m.vars[k] = NIL
+            } else if op == PATH_BEGIN || op == PATH_END { m.h.drop(m.path); m.path = m.pop() }
+            else if op == TRY_BEGIN {
+                if !raising { let v: V = m.pop(); m.h.drop(v) } else {
+                    let e: V = m.h.errs[m.error.bits].msg
+                    if e.kind == INVALID && e.form == WITH_MESSAGE { let k: V = m.h.keep(e); m.fail(k) } else {
+                        let v: V = m.pop()
+                        m.h.drop(v)
+                        let msg: V = m.h.msg_of(m.error)
+                        m.error = NIL
+                        m.push(msg)
+                        pc += 2 + m.c.words[pc + 1].to_u64()
+                        continue
+                    }
+                }
+            } else if op == TRY_END { if raising { m.error = m.h.fail(m.error) } }
+            else if op == DESTRUCTURE_ALT {
+                if !raising { let v: V = m.pop(); m.h.drop(v) } else {
+                    m.fail(NIL)
+                    pc += 2 + m.c.words[pc + 1].to_u64()
+                    continue
+                }
+            }
+        } else if op == LOADK {
+            let k: V = m.h.keep(m.c.consts[m.c.words[pc + 1].to_u64()])
+            let v: V = m.pop()
+            m.h.drop(v)
+            m.push(k)
+            pc += 2
+        } else if op == DUP {
+            let v: V = m.pop()
+            m.push(m.h.keep(v))
+            m.push(v)
+            pc += 1
+        } else if op == LOADV {
+            let k: V = m.h.keep(m.vars[m.var(m.c.words[pc + 1], m.c.words[pc + 2])])
+            let v: V = m.pop()
+            m.h.drop(v)
+            m.push(k)
+            pc += 3
+        } else if op == STOREV || op == STOREVN {
+            if op == STOREVN { m.fork(pc) }
+            let v: V = m.pop()
+            let k: u64 = m.var(m.c.words[pc + 1], m.c.words[pc + 2])
+            m.h.drop(m.vars[k])
+            m.vars[k] = v
+            pc += 3
+        } else if op == POP { let v: V = m.pop(); m.h.drop(v); pc += 1 }
+        else if op == INDEX || op == INDEX_OPT {
+            let t: V = m.pop()
+            let k: V = m.pop()
+            if !m.intact(t) { m.not_a_path("near attempt to access element ", k, t); ok = false } else {
+                let v: V = m.h.get(t, k)
+                if v.kind != INVALID { m.step(k, v); m.push(v); pc += 1 } else {
+                    m.h.drop(k)
+                    if op == INDEX { m.fail(v) } else { m.h.drop(v) }
+                    ok = false
+                }
+            }
+        } else if op == PUSHK_UNDER {
+            let k: V = m.h.keep(m.c.consts[m.c.words[pc + 1].to_u64()])
+            let v: V = m.pop()
+            m.push(k)
+            m.push(v)
+            pc += 2
+        } else if op == SUBEXP_BEGIN {
+            let v: V = m.pop()
+            m.push(m.h.keep(v))
+            m.push(v)
+            m.nest += 1
+            pc += 1
+        } else if op == SUBEXP_END {
+            m.nest -= 1
+            let a: V = m.pop()
+            let b: V = m.pop()
+            m.push(a)
+            m.push(b)
+            pc += 1
+        } else if op == CALL_BUILTIN {
+            let n: u32 = m.c.words[pc + 1]
+            let a: V = m.pop()
+            let b: V = if n > 1 { m.pop() } else { NIL }
+            let c: V = if n > 2 { m.pop() } else { NIL }
+            let d: V = if n > 3 { m.pop() } else { NIL }
+            let v: V = m.builtin(m.c.words[pc + 2], a, b, c, d)
+            if v.kind != INVALID { m.push(v); pc += 3 } else { if v.form == WITH_MESSAGE { m.fail(v) }; ok = false }
+        } else if op == CALL_JQ || op == TAIL_CALL_JQ {
+            let input: V = m.pop()
+            let n: u64 = m.c.words[pc + 1].to_u64()
+            let ret: u32 = (pc + 4 + n * 2).to_u32()
+            let data: u32 = m.top
+            let f: V = m.closure(m.c.words[pc + 2], m.c.words[pc + 3])
+            if op == TAIL_CALL_JQ {
+                let c: Call = m.calls[m.frame.to_u64()]
+                ret = c.ret
+                data = c.data
+                m.leave()
+            }
+            m.enter(f, pc + 4, n, ret, data)
+            pc = m.c.funcs[f.len.to_u64()].start
+            m.push(input)
+        } else if op == RET {
+            let v: V = m.pop()
+            let c: Call = m.calls[m.frame.to_u64()]
+            if c.ret == NOWHERE {
+                let data: u32 = m.top
+                m.push(NIL)
+                m.save(pc, data, m.frame)
+                return v
+            }
+            pc = c.ret.to_u64()
+            m.leave()
+            m.push(v)
+        } else if op == JUMP { pc += 2 + m.c.words[pc + 1].to_u64() }
+        else if op == JUMP_F {
+            let k: u8 = m.cells[m.top.to_u64()].v.kind
+            pc += 2
+            if k == FALSE || k == NULL { pc += m.c.words[pc - 1].to_u64() }
+        } else if op == FORK || op == TRY_BEGIN || op == DESTRUCTURE_ALT { m.fork(pc); pc += 2 }
+        else if op == TRY_END { m.fork(pc); pc += 1 }
+        else if op == BACKTRACK { ok = false }
+        else if op == EACH || op == EACH_OPT {
+            let i: u64 = 0
+            let t: V = NIL
+            if back { back = false; let k: V = m.pop(); i = k.bits + 1; t = m.pop() } else {
+                t = m.pop()
+                if !m.intact(t) { m.not_a_path("near attempt to iterate through ", NONE, t); t = NONE }
+            }
+            let n: u64 = 0
+            if raising { m.h.drop(t); ok = false }
+            else if t.kind == ARRAY { n = t.len.to_u64() }
+            else if t.kind == OBJECT { i = m.h.next_slot(t, i); n = m.h.slots_of(t) }
+            else {
+                if op == EACH && t.kind != INVALID {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                    b.push_str("Cannot iterate over ")
+                    m.h.push_kind(mut b, t)
+                    let e: V = m.h.fail_bytes(b)
+                    m.fail(e)
+                }
+                m.h.drop(t)
+                ok = false
+            }
+            if ok && i >= n { m.h.drop(t); ok = false }
+            if ok {
+                let key: V = NIL
+                let v: V = NIL
+                if t.kind == ARRAY { key = num(i.to_f64()); v = m.h.keep(m.h.at(t, i)) } else {
+                    let s: Slot = m.h.slot(t, i)
+                    if m.nest == 0 && m.path.kind == ARRAY { key = m.h.keep(key_of(s)) }
+                    v = m.h.keep(s.val)
+                }
+                // The last item of an array needs no way back.
+                if t.kind == ARRAY && i + 1 == n { m.h.drop(t) } else {
+                    let data: u32 = m.top
+                    m.push(t)
+                    m.push(V { kind: NUMBER, form: COMPUTED, off: 0, len: 0, bits: i })
+                    m.save(pc, data, m.frame)
+                }
+                m.step(key, v)
+                m.push(v)
+                pc += 1
+            }
+        } else if op == APPEND {
+            let v: V = m.pop()
+            let k: u64 = m.var(m.c.words[pc + 1], m.c.words[pc + 2])
+            let a: V = m.vars[k]
+            m.vars[k] = m.h.append(a, v)
+            pc += 3
+        } else if op == INSERT {
+            let s: V = m.pop()
+            let v: V = m.pop()
+            let k: V = m.pop()
+            let o: V = m.pop()
+            if k.kind == STRING { let r: V = m.h.put(o, k, v); m.push(r); m.push(s); pc += 1 } else {
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                b.push_str("Cannot use ")
+                m.h.push_kind(mut b, k)
+                b.push_str(" as object key")
+                for x in [s, v, k, o] { m.h.drop(x) }
+                let e: V = m.h.fail_bytes(b)
+                m.fail(e)
+                ok = false
+            }
+        } else if op == LOADVN {
+            let v: V = m.pop_away()
+            m.h.drop(v)
+            let k: u64 = m.var(m.c.words[pc + 1], m.c.words[pc + 2])
+            let x: V = m.vars[k]
+            m.vars[k] = NIL
+            m.push(x)
+            pc += 3
+        } else if op == DUPN {
+            let v: V = m.pop_away()
+            m.push(m.h.keep(v))
+            m.push(v)
+            pc += 1
+        } else if op == DUP2 {
+            let keep: V = m.pop()
+            let v: V = m.pop()
+            m.push(m.h.keep(v))
+            m.push(keep)
+            m.push(v)
+            pc += 1
+        } else if op == RANGE {
+            back = false
+            let k: u64 = m.var(m.c.words[pc + 1], m.c.words[pc + 2])
+            let max: V = m.pop()
+            let x: V = m.vars[k]
+            ok = false
+            if raising { m.h.drop(max) }
+            else if x.kind != NUMBER || max.kind != NUMBER { m.h.drop(max); let e: V = m.h.fail_with("Range bounds must be numeric"); m.fail(e) }
+            else if m.h.f64_of(x) >= m.h.f64_of(max) { m.h.drop(max) }
+            else {
+                ok = true
+                m.vars[k] = num(m.h.f64_of(x) + 1.0)
+                let data: u32 = m.top
+                m.push(max)
+                m.save(pc, data, m.frame)
+                m.push(x)
+                pc += 3
+            }
+        } else if op == GENLABEL {
+            let o: V = m.h.object()
+            o = m.h.put_str(o, "__jq", num(m.labels.to_f64()))
+            m.labels += 1
+            m.push(o)
+            pc += 1
+        } else if op == PATH_BEGIN {
+            let v: V = m.pop()
+            m.push(m.path)
+            m.fork(pc)
+            m.push(num(m.nest.to_f64()))
+            m.push(m.at)
+            m.push(m.h.keep(v))
+            m.path = m.h.array()
+            m.at = v
+            m.nest = 0
+            pc += 1
+        } else if op == PATH_END {
+            let v: V = m.pop()
+            if !m.intact(v) { m.not_a_path("with result ", NONE, v); ok = false } else {
+                m.h.drop(v)
+                let at: V = m.pop()
+                let nest: V = m.pop()
+                let path: V = m.path
+                m.path = m.pop()
+                let data: u32 = m.top
+                m.push(m.h.keep(path))
+                m.save(pc, data, m.frame)
+                m.push(path)
+                m.nest = std.f64.from_bits(nest.bits).to_u32()
+                m.h.drop(m.at)
+                m.at = at
+                pc += 1
+            }
+        } else if op == STORE_GLOBAL {
+            let v: V = m.h.keep(m.c.consts[m.c.words[pc + 1].to_u64()])
+            let k: u64 = m.var(m.c.words[pc + 2], m.c.words[pc + 3])
+            m.h.drop(m.vars[k])
+            m.vars[k] = v
+            pc += 4
+        } else if op == ERRORK {
+            let k: V = m.h.keep(m.c.consts[m.c.words[pc + 1].to_u64()])
+            let e: V = m.h.fail(k)
+            m.fail(e)
+            ok = false
+        } else { pc += 1 }
+        if ok { continue }
+        let to: u32 = m.restore()
+        if to == NOWHERE {
+            if m.error.kind == INVALID { let e: V = m.error; m.error = NIL; return e }
+            return NONE
+        }
+        pc = to.to_u64()
+        back = true
+    }
+}
+
+// Functions.
+
+/// jq's functions in C, in its order, with how many arguments they take beside their input.
+pub const FUNCTIONS: [(str, i64); 134] = [
+    ("acos", 0), ("acosh", 0), ("asin", 0), ("asinh", 0), ("atan", 0), ("atan2", 2), ("atanh", 0), ("cbrt", 0), ("cos", 0), ("cosh", 0), ("exp", 0), ("exp2", 0), ("floor", 0), ("hypot", 2), ("j0", 0), ("j1", 0),
+    ("log", 0), ("log10", 0), ("log2", 0), ("pow", 2), ("remainder", 2), ("sin", 0), ("sinh", 0), ("sqrt", 0), ("tan", 0), ("tanh", 0), ("tgamma", 0), ("y0", 0), ("y1", 0), ("jn", 2), ("yn", 2), ("ceil", 0),
+    ("copysign", 2), ("drem", 2), ("erf", 0), ("erfc", 0), ("exp10", 0), ("expm1", 0), ("fabs", 0), ("fdim", 2), ("fma", 3), ("fmax", 2), ("fmin", 2), ("fmod", 2), ("gamma", 0), ("lgamma", 0), ("log1p", 0), ("logb", 0),
+    ("nearbyint", 0), ("nextafter", 2), ("nexttoward", 2), ("rint", 0), ("round", 0), ("scalb", 2), ("scalbln", 2), ("significand", 0), ("trunc", 0), ("ldexp", 2), ("frexp", 0), ("modf", 0), ("lgamma_r", 0), ("_negate", 0), ("_plus", 2), ("_minus", 2),
+    ("_multiply", 2), ("_divide", 2), ("_mod", 2), ("_equal", 2), ("_notequal", 2), ("_less", 2), ("_greater", 2), ("_lesseq", 2), ("_greatereq", 2), ("tojson", 0), ("fromjson", 0), ("tonumber", 0), ("tostring", 0), ("keys", 0), ("keys_unsorted", 0), ("startswith", 1),
+    ("endswith", 1), ("ltrimstr", 1), ("rtrimstr", 1), ("split", 1), ("explode", 0), ("implode", 0), ("_strindices", 1), ("setpath", 2), ("getpath", 1), ("delpaths", 1), ("has", 1), ("contains", 1), ("length", 0), ("utf8bytelength", 0), ("type", 0), ("isinfinite", 0),
+    ("isnan", 0), ("isnormal", 0), ("infinite", 0), ("nan", 0), ("sort", 0), ("_sort_by_impl", 1), ("_group_by_impl", 1), ("min", 0), ("max", 0), ("_min_by_impl", 1), ("_max_by_impl", 1), ("error", 0), ("format", 1), ("env", 0), ("halt", 0), ("halt_error", 1),
+    ("get_search_list", 0), ("get_prog_origin", 0), ("get_jq_origin", 0), ("_match_impl", 3), ("modulemeta", 0), ("input", 0), ("debug", 0), ("stderr", 0), ("strptime", 1), ("strftime", 1), ("strflocaltime", 1), ("mktime", 0), ("gmtime", 0), ("localtime", 0), ("now", 0), ("input_filename", 0),
+    ("input_line_number", 0), ("", 0), ("", 0), ("", 0), ("", 0), ("", 0)]
+
+priv const LAST_MATH: u32 = 60
+
+pub fn Vm.builtin(mut m: Vm, id: u32, a: V, b: V, c: V, d: V) -> V needs { Sys, Libm, std.sys.Env } {
+    if id <= LAST_MATH { return m.h.math(id, a, b, c, d) }
+    match id {
+        61u32 => if a.kind != NUMBER { m.h.type_error(a, "cannot be negated") } else { let x: f64 = m.h.f64_of(a); m.h.drop(a); num(-x) },
+        n if n >= 62 && n <= 72 => { m.h.drop(a); m.h.binary((id - 62).to_u8(), b, c) },
+        73u32 => { let t: V = m.h.json_text(a); m.h.drop(a); t },
+        74u32 => if a.kind != STRING { m.h.type_error(a, "only strings can be parsed") } else { let t: str = m.h.str_of(a).to_owned(); m.h.drop(a); m.h.parse_text(t) },
+        75u32 => {
+            if a.kind == NUMBER { return a }
+            if a.kind == STRING {
+                let t: Vec<u8> = m.h.c_bytes(a).to_vec()
+                let v: V = m.h.parse_text(t)
+                if v.kind == INVALID || v.kind == NUMBER { m.h.drop(a); return v }
+                m.h.drop(v)
+            }
+            m.h.type_error(a, "cannot be parsed as a number")
+        },
+        76u32 => m.h.tostring(a),
+        77u32 => m.h.keys(a, true),
+        78u32 => m.h.keys(a, false),
+        79u32 | 80u32 => {
+            if a.kind != STRING || b.kind != STRING { return m.h.refuse(a, b, if id == 79 { "startswith() requires string inputs" } else { "endswith() requires string inputs" }) }
+            let r: bool = if id == 79 { m.h.str_of(a).starts_with(m.h.str_of(b)) } else { m.h.str_of(a).ends_with(m.h.str_of(b)) }
+            m.h.drop(a)
+            m.h.drop(b)
+            truth(r)
+        },
+        81u32 | 82u32 => {
+            let left: bool = id == 81
+            if a.kind != STRING || b.kind != STRING || !(if left { m.h.str_of(a).starts_with(m.h.str_of(b)) } else { m.h.str_of(a).ends_with(m.h.str_of(b)) }) { m.h.drop(b); return a }
+            let n: u64 = m.h.str_of(b).len()
+            let s: view str = m.h.str_of(a)
+            let t: str = if left { s[n..s.len()].clone() } else { s[0..s.len() - n].clone() }
+            m.h.drop(a)
+            m.h.drop(b)
+            m.h.text(move t)
+        },
+        83u32 => if a.kind != STRING || b.kind != STRING { m.h.refuse(a, b, "split input and separator must be strings") } else { m.h.split(a, b) },
+        84u32 => if a.kind != STRING { m.h.drop(a); m.h.fail_with("explode input must be a string") } else { m.h.explode(a) },
+        85u32 => if a.kind != ARRAY { m.h.drop(a); m.h.fail_with("implode input must be an array") } else { m.h.implode(a) },
+        86u32 => {
+            if a.kind != STRING { m.h.drop(b); return m.h.type_error(a, "cannot be searched, as it is not a string") }
+            if b.kind != STRING { m.h.drop(a); return m.h.type_error(b, "is not a string") }
+            m.h.text_indexes(a, b)
+        },
+        87u32 => m.h.setpath(a, b, c),
+        88u32 => {
+            let v: V = m.h.getpath(m.h.keep(a), b)
+            // In a path this is a step of its own.
+            if m.nest == 0 && m.path.kind == ARRAY && v.kind != INVALID && identical(a, m.at) {
+                m.path = m.h.join_arrays(m.path, b)
+                m.h.drop(m.at)
+                m.at = m.h.keep(v)
+            } else { m.h.drop(b) }
+            m.h.drop(a)
+            v
+        },
+        89u32 => m.h.delpaths(a, b),
+        90u32 => m.h.has(a, b),
+        91u32 => {
+            if a.kind != b.kind { return m.h.type_error2(a, b, "cannot have their containment checked") }
+            let r: i64 = m.h.contains(a, b, 0)
+            m.h.drop(a)
+            m.h.drop(b)
+            if r < 0 { m.h.fail_with("Containment check too deep") } else { truth(r > 0) }
+        },
+        92u32 => {
+            let n: f64 = if a.kind == ARRAY { a.len.to_f64() } else if a.kind == OBJECT { m.h.objs[a.bits].live.to_f64() } else if a.kind == STRING { count_chars(m.h.bytes_of(a)).to_f64() }
+                else if a.kind == NUMBER { let x: f64 = m.h.f64_of(a); std.f64.from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffff) } else if a.kind == NULL { 0.0 } else { return m.h.type_error(a, "has no length") }
+            m.h.drop(a)
+            num(n)
+        },
+        93u32 => if a.kind != STRING { m.h.type_error(a, "only strings have UTF-8 byte length") } else { let n: u64 = m.h.str_of(a).len(); m.h.drop(a); num(n.to_f64()) },
+        94u32 => { let t: str = kind_name(a); m.h.drop(a); m.h.text(move t) },
+        95u32 | 96u32 | 97u32 => {
+            let x: f64 = if a.kind == NUMBER { m.h.f64_of(a) } else { 0.0 }
+            let is: bool = a.kind == NUMBER
+            m.h.drop(a)
+            let size: f64 = std.f64.from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffff)
+            truth(is && (if id == 95 { x.is_infinite() } else if id == 96 { x.is_nan() } else { size >= std.f64.MIN_POSITIVE && size <= std.f64.MAX }))
+        },
+        98u32 => { m.h.drop(a); num(std.f64.INFINITY) },
+        99u32 => { m.h.drop(a); num(std.f64.NAN) },
+        100u32 => if a.kind != ARRAY { m.h.type_error(a, "cannot be sorted, as it is not an array") } else { m.h.sort(m.h.keep(a), a) },
+        101u32 | 102u32 => {
+            if a.kind != ARRAY || b.kind != ARRAY || a.len != b.len { return m.h.type_error2(a, b, "cannot be sorted, as they are not both arrays") }
+            if id == 101 { m.h.sort(a, b) } else { m.h.group(a, b) }
+        },
+        103u32 | 104u32 => m.h.extreme(m.h.keep(a), a, id == 103),
+        105u32 | 106u32 => m.h.extreme(a, b, id == 105),
+        107u32 => m.h.fail(a),
+        108u32 => m.h.format(a, b),
+        109u32 => {
+            m.h.drop(a)
+            let o: V = m.h.object()
+            for (k, v) in m.env { let key: V = m.h.keep(k); o = m.h.put(o, key, if v.kind == INVALID { NIL } else { m.h.keep(v) }) }
+            o
+        },
+        110u32 => { m.h.drop(a); m.halted = true; m.exit_code = NONE; m.exit_msg = NONE; YES },
+        111u32 => {
+            if b.kind != NUMBER { m.h.drop(b); return m.h.type_error(a, "halt_error/1: number required") }
+            m.halted = true
+            m.exit_code = b
+            m.exit_msg = a
+            YES
+        },
+        112u32 => { m.h.drop(a); m.h.keep(m.libraries) },
+        113u32 => { m.h.drop(a); m.h.keep(m.program_origin) },
+        114u32 => { m.h.drop(a); m.h.keep(m.origin) },
+        115u32 => m.matches(a, b, c, d),
+        116u32 => if a.kind != STRING { m.h.drop(a); m.h.fail_with("modulemeta input module name must be a string") } else { m.module_meta(a) },
+        117u32 => { m.h.drop(a); let v: V = m.read_value(); if v.kind == INVALID && v.form != WITH_MESSAGE { m.h.fail_with("break") } else { v } },
+        118u32 => {
+            let s: Style = m.style.on_one_line()
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let tag: V = m.h.text("DEBUG:")
+            let x: V = m.h.array_of([tag, m.h.keep(a)])
+            m.h.push_json(mut b, x, s, 0)
+            m.h.drop(x)
+            b.push_byte('\n')
+            m.out.tell(b.view_of())
+            a
+        },
+        119u32 => { if a.kind == STRING { m.out.tell(m.h.bytes_of(a)) } else { let t: std.bytes.Bytes = m.h.to_json(a); m.out.tell(t.view_of()) }; a },
+        120u32 => { m.zone.open(); m.h.strptime(a, b, mut m.zone) },
+        121u32 => { m.zone.open(); m.h.strftime(a, b, mut m.zone, false) },
+        122u32 => { m.zone.open(); m.h.strftime(a, b, mut m.zone, true) },
+        123u32 => m.h.mktime(a),
+        124u32 => m.h.broken_down(a, mut m.zone, false),
+        125u32 => { m.zone.open(); m.h.broken_down(a, mut m.zone, true) },
+        126u32 => { m.h.drop(a); let t: [i64; 2] = [0, 0]; let _ = Sys.gettimeofday(mut t, 0); num(t[0].to_f64() + t[1].to_f64() / 1000000.0) },
+        127u32 => { m.h.drop(a); m.input_name() },
+        128u32 => { m.h.drop(a); let n: u64 = m.input.line(mut m.out); num(n.to_f64()) },
+        _ => m.h.fail_with("Function takes too many arguments"),
+    }
+}
+
+pub fn Style.on_one_line(s: Style) -> Style { Style { indent: 0, ascii: s.ascii, sorted: s.sorted, colors: s.colors.clone() } }
+
+/// `[text] | match(regex; flags)`, and whether there is any with `test`.
+pub fn Vm.matches(mut m: Vm, text: V, re: V, flags: V, any: V) -> V {
+    let only: bool = any.kind == TRUE
+    if text.kind != STRING { m.h.drop(re); m.h.drop(flags); return m.h.type_error(text, "cannot be matched, as it is not a string") }
+    if re.kind != STRING { m.h.drop(text); m.h.drop(flags); return m.h.type_error(re, "is not a string") }
+    let opts: u8 = 0
+    let all: bool = false
+    if flags.kind == STRING {
+        let wrong: bool = false
+        for c in m.h.bytes_of(flags) {
+            if c == 'g' { all = true } else if c == 'i' { opts |= IGNORE_CASE } else if c == 'x' { opts |= EXTENDED } else if c == 'm' || c == 'p' { opts |= DOT_ALL } else if c == 's' {}
+            else if c == 'l' { opts |= FIND_LONGEST } else if c == 'n' { opts |= NOT_EMPTY } else { wrong = true; break }
+        }
+        if wrong { m.h.drop(text); m.h.drop(re); let t: V = m.h.push_text(flags, " is not a valid modifier string"); return m.h.fail(t) }
+        m.h.drop(flags)
+    } else if flags.kind != NULL { m.h.drop(text); m.h.drop(re); return m.h.type_error(flags, "is not a string") }
+    let at: u64 = 0
+    while at < m.regexes.len() && !(m.regexes[at].1 == opts && m.regexes[at].0 == m.h.str_of(re)) { at += 1 }
+    if at == m.regexes.len() {
+        match try Regex.compile(m.h.bytes_of(re), opts) {
+            .Ok(r) => { if at >= 64 { m.regexes.clear(); at = 0 }; m.regexes.push((m.h.str_of(re).to_owned(), opts, r.clone())) },
+            .Err(e) => { m.h.drop(text); m.h.drop(re); return m.h.fail_with("Regex failure: ${e.msg}") },
+        }
+    }
+    m.h.drop(re)
+    let s: str = std.mem.take(mut m.h.texts[text.bits].s)
+    let out: V = if only { NO } else { m.h.array() }
+    let d: [u8] = s
+    let start: u64 = 0
+    let where: Vec<i64> = []
+    // How many characters lie before a place that was reached already.
+    let near: (u64, u64) = (0, 0)
+    loop {
+        let found: Result<bool, BadPattern> = try m.regexes[at].2.search(mut m.matcher, d, start, mut where)
+        match found {
+            .Err(e) => { m.h.drop(out); out = m.h.fail_with("Regex failure: ${e.msg}"); break },
+            .Ok(yes) => if !yes { break },
+        }
+        if only { out = YES; break }
+        let a: u64 = where[0].to_u64()
+        let b: u64 = where[1].to_u64()
+        let groups: V = m.h.array()
+        let begin: u64 = if a == b { chars_to(d, a, mut near) } else { 0 }
+        let whole: (u64, u64) = if a < b { place_of(d, a, b, mut near) } else { (begin, 0) }
+        if a == b {
+            // In an empty match every group is said to be here and empty, whatever it did.
+            for _ in 1..where.len() / 2 { let e: V = m.h.text(""); let c: V = m.h.capture(begin, 0, e, true); groups = m.h.append(groups, c) }
+        } else {
+            for g in 1..where.len() / 2 {
+                let x: i64 = where[g * 2]
+                let y: i64 = where[g * 2 + 1]
+                let c: V = NIL
+                if x < 0 { c = m.h.capture(0, 0, NIL, true) }
+                else if x >= y { let e: V = m.h.text(""); c = m.h.capture(chars_to(d, x.to_u64(), mut near), 0, e, true) }
+                else { let t: V = m.h.text_of(d[x.to_u64()..y.to_u64()]); let w: (u64, u64) = place_of(d, x.to_u64(), y.to_u64(), mut near); c = m.h.capture(w.0, w.1, t, false) }
+                groups = m.h.append(groups, c)
+            }
+        }
+        for (name, g) in m.regexes[at].2.names {
+            let i: u64 = g.to_u64() - 1
+            let c: V = m.h.at(groups, i)
+            m.h.lists[groups.bits].items[groups.off.to_u64() + i] = NIL
+            let t: V = m.h.text_of(name)
+            let n: V = m.h.put_str(c, "name", t)
+            m.h.lists[groups.bits].items[groups.off.to_u64() + i] = n
+        }
+        let o: V = m.h.object()
+        o = m.h.put_str(o, "offset", num(whole.0.to_f64()))
+        o = m.h.put_str(o, "length", num(whole.1.to_f64()))
+        let t: V = m.h.text_of(d[std.num.min(a, b)..b])
+        o = m.h.put_str(o, "string", t)
+        o = m.h.put_str(o, "captures", groups)
+        out = m.h.append(out, o)
+        start = if a == b { b + 1 } else { b }
+        if !all || start > d.len { break }
+    }
+    m.h.texts[text.bits].s = move s
+    m.h.drop(text)
+    out
+}
+
+/// jq steps over characters by their first byte, also from the middle of one.
+priv fn step_len(c: u8) -> u64 { if c & 0x80 == 0 { 1 } else if c & 0xe0 == 0xc0 { 2 } else if c & 0xf0 == 0xe0 { 3 } else { 4 } }
+
+priv fn count_steps(d: [u8], from: u64, to: u64) -> u64 { let i: u64 = from; let n: u64 = 0; while i < to { i += step_len(d[i]); n += 1 }; n }
+
+/// The offset and the length in characters of what lies from `a` to `b`. When `a` lies inside a character jq
+/// never gets to see it, and counts from the front.
+priv fn place_of(d: [u8], a: u64, b: u64, mut near: (u64, u64)) -> (u64, u64) {
+    let n: u64 = chars_to(d, a, mut near)
+    if near.0 == a { (n, count_steps(d, a, b)) } else { (0, count_steps(d, 0, b)) }
+}
+
+priv fn chars_to(d: [u8], to: u64, mut near: (u64, u64)) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    if near.0 <= to { i = near.0; n = near.1 }
+    while i < to { i += step_len(d[i]); n += 1 }
+    if i == to { near = (i, n) }
+    n
+}
+
+/// `unset` for a group that is empty or took no part, whose fields come in another order.
+pub fn Heap.capture(mut h: Heap, offset: u64, len: u64, s: V, unset: bool) -> V {
+    let o: V = h.object()
+    o = h.put_str(o, "offset", if s.kind == NULL { num(-1.0) } else { num(offset.to_f64()) })
+    if unset { o = h.put_str(o, "string", s) }
+    o = h.put_str(o, "length", num(len.to_f64()))
+    if !unset { o = h.put_str(o, "string", s) }
+    h.put_str(o, "name", NIL)
+}
+
+// Mathematics.
+
+pub fn Heap.math(mut h: Heap, id: u32, a: V, b: V, c: V, d: V) -> V needs { Libm } {
+    let takes: i64 = FUNCTIONS[id.to_u64()].1
+    if takes == 0 {
+        if a.kind != NUMBER { return h.type_error(a, "number required") }
+        let x: f64 = h.f64_of(a)
+        h.drop(a)
+        if id == 58 {
+            if x == 0.0 || x.is_nan() || x.is_infinite() { return h.array_of([num(x), num(0.0)]) }
+            let e: i64 = exponent(x) + 1
+            return h.array_of([num(Libm.scalbn(x, (-e).to_i32())), num_of(e)])
+        }
+        if id == 59 { let t: f64 = x.trunc(); return h.array_of([num(if x.is_infinite() { std.f64.copysign(0.0, x) } else { std.f64.copysign(x - t, x) }), num(t)]) }
+        if id == 60 { let s: [i32; 1] = [0]; let r: f64 = Libm.lgamma_r(x, mut s); return h.array_of([num(r), num_of(s[0].to_i64())]) }
+        return num(math_one(id, x))
+    }
+    h.drop(a)
+    let args: Vec<V> = if takes == 3 { [b, c, d] } else { [b, c] }
+    for i in 0..args.len() {
+        if args[i].kind == NUMBER { continue }
+        for j in 0..args.len() { if j != i { h.drop(args[j]) } }
+        return h.type_error(args[i], "number required")
+    }
+    let x: f64 = h.f64_of(b)
+    let y: f64 = h.f64_of(c)
+    let z: f64 = if takes == 3 { h.f64_of(d) } else { 0.0 }
+    h.drop(b)
+    h.drop(c)
+    if takes == 3 { h.drop(d); return num(Libm.fma(x, y, z)) }
+    num(match id {
+        5u32 => exact_atan2(x, y, Libm.atan2(x, y)),
+        13u32 => exact_hypot(x, y, Libm.hypot(x, y)),
+        19u32 => Libm.pow(x, y),
+        20u32 | 33u32 => Libm.remainder(x, y),
+        29u32 => Libm.jn(c_int(x), y),
+        30u32 => Libm.yn(c_int(x), y),
+        32u32 => std.f64.copysign(x, y),
+        39u32 => if x.is_nan() || y.is_nan() { std.f64.NAN } else if x > y { x - y } else { 0.0 },
+        41u32 => if x.is_nan() { y } else if y.is_nan() { x } else if x > y || (x == y && x.to_bits() >> 63 == 0) { x } else { y },
+        42u32 => if x.is_nan() { y } else if y.is_nan() { x } else if x < y || (x == y && x.to_bits() >> 63 == 1) { x } else { y },
+        43u32 => Libm.fmod(x, y),
+        49u32 | 50u32 => Libm.nextafter(x, y),
+        53u32 => scalb(x, y),
+        54u32 => Libm.scalbn(x, std.num.clamp(c_long(y), -100_000, 100_000).to_i32()),
+        57u32 => Libm.scalbn(x, c_int(y)),
+        _ => 0.0,
+    })
+}
+
+priv fn scalb(x: f64, y: f64) -> f64 needs { Libm } {
+    if x.is_nan() || y.is_nan() { return x * y }
+    if y.is_infinite() { return if y > 0.0 { x * y } else if x == 0.0 { x } else if x.is_infinite() { std.f64.NAN } else { x / -y } }
+    if y.trunc() != y { return std.f64.NAN }
+    Libm.scalbn(x, std.num.clamp(y.to_i64(), -65_000, 65_000).to_i32())
+}
+
+/// The power of two below `x`.
+priv fn exponent(x: f64) -> i64 {
+    let e: i64 = ((x.to_bits() >> 52) & 0x7ff).to_i64()
+    if e != 0 { return e - 1023 }
+    let y: f64 = x * 18014398509481984.0
+    ((y.to_bits() >> 52) & 0x7ff).to_i64() - 1023 - 54
+}
+
+priv fn math_one(id: u32, x: f64) -> f64 needs { Libm } {
+    match id {
+        0u32 => exact_acos(x, Libm.acos(x)), 1u32 => Libm.acosh(x), 2u32 => exact_asin(x, Libm.asin(x)), 3u32 => Libm.asinh(x), 4u32 => exact_atan(x, Libm.atan(x)), 6u32 => Libm.atanh(x), 7u32 => Libm.cbrt(x), 8u32 => exact_cos(x), 9u32 => Libm.cosh(x),
+        10u32 => Libm.exp(x), 11u32 => Libm.exp2(x), 12u32 => x.floor(), 14u32 => Libm.j0(x), 15u32 => Libm.j1(x), 16u32 => Libm.log(x), 17u32 => Libm.log10(x), 18u32 => Libm.log2(x), 21u32 => exact_sin(x),
+        22u32 => Libm.sinh(x), 23u32 => x.sqrt(), 24u32 => exact_tan(x), 25u32 => Libm.tanh(x), 26u32 => Libm.tgamma(x), 27u32 => Libm.y0(x), 28u32 => Libm.y1(x), 31u32 => x.ceil(), 34u32 => Libm.erf(x),
+        35u32 => Libm.erfc(x), 36u32 => exact_exp10(x, Libm.exp10(x)), 37u32 => Libm.expm1(x), 38u32 => std.f64.from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffff),
+        44u32 | 45u32 => { let s: [i32; 1] = [0]; Libm.lgamma_r(x, mut s) },
+        46u32 => Libm.log1p(x),
+        47u32 => if x == 0.0 { std.f64.NEG_INFINITY } else if x.is_nan() || x.is_infinite() { x * x } else { exponent(x).to_f64() },
+        48u32 | 51u32 => std.f64.round_ties_even(x),
+        52u32 => std.f64.round(x),
+        55u32 => if x == 0.0 || x.is_nan() || x.is_infinite() { x } else { Libm.scalbn(x, (-exponent(x)).to_i32()) },
+        56u32 => x.trunc(),
+        _ => 0.0,
+    }
+}

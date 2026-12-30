@@ -1,6 +1,6 @@
 /// The system's words for each error number, as Debian's C library says them (`strerror`). musl has other
 /// words for many.
-namespace original
+namespace engine
 
 priv const WORDS: [str; 134] = [
     "Success",
@@ -139,11 +139,11 @@ priv const WORDS: [str; 134] = [
     "Memory page has hardware error",
 ]
 
-pub fn words_of(code: i32) -> str {
+pub fn error_words(code: i32) -> str {
     if code >= 0i32 && code < 134i32 { WORDS[code.to_u64()] } else { "Unknown error $code" }
 }
 
 /// The same for the standard library's kinds of failure.
 pub fn words_for(kind: std.sys.IoKind) -> str {
-    match kind { .Other { code } => words_of(code), .TimedOut => words_of(110i32), _ => kind.message() }
+    match kind { .Other { code } => error_words(code), .TimedOut => error_words(110i32), _ => kind.message() }
 }

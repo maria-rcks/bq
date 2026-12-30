@@ -1,6 +1,6 @@
 namespace jq;
 
-/// Local time is the original's: what `%Z` prints depends on the time zone's files, on rules in `TZ`,
+/// Local time is the engine's: what `%Z` prints depends on the time zone's files, on rules in `TZ`,
 /// and on what was converted before. `takes_zone` finds the filters that need it.
 ///
 /// Whether a date format asks for the zone: `%Z`, or `%s`, which takes the date for local time.

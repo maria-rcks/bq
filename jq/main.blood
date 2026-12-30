@@ -136,7 +136,7 @@ priv const OUT_BLOCK: u64 = 4096u64
 /// stream. A failed input can advance to the next file instead.
 priv fn write_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { Fault } {
     try { std.sys.Stdio.write_out(bytes)? } catch {
-        std.sys.IoError { kind, .. } => fail Fault { kind: .Output, msg: original.words_for(kind), path: "" },
+        std.sys.IoError { kind, .. } => fail Fault { kind: .Output, msg: engine.words_for(kind), path: "" },
     }
 }
 
@@ -232,9 +232,13 @@ priv fn argument_file(opt: str, name: str, path: std.path.OsPath, cap: u64, mut 
             return .Null
         }
         if !(info.kind is .File) { fail io(shown, "not a regular file") }
-        std.sys.Fs.read_os(path)?
+        let all = std.sys.Fs.read_os(path)?
+        // jq reads in blocks. A number that ends the file and a block at once is lost to it, and a broken
+        // character on the edge of one counts twice; the engine goes by the same blocks.
+        if all.len() >= 4096u64 && (if opt == "--rawfile" { !std.bytes.is_valid_utf8(all.view_of()) } else { letter(all[all.len() - 1u64]) || digit(all[all.len() - 1u64]) || all[all.len() - 1u64] == '.' }) { fail io(shown, "blocks matter") }
+        move all
     } catch {
-        std.sys.IoError { kind, .. } => fail io("", "Bad JSON in ${opt} ${name} ${shown}: Could not open ${shown}: ${original.words_for(kind)}"),
+        std.sys.IoError { kind, .. } => fail io("", "Bad JSON in ${opt} ${name} ${shown}: Could not open ${shown}: ${engine.words_for(kind)}"),
         _ => ?,
     }
     if opt == "--rawfile" { return .Str(jq_text(raw.view_of())) }
@@ -336,7 +340,7 @@ priv fn read_pipe_arg(pipe: PipeArg, name: str) -> Value needs { std.sys.Fs } fa
     let opt = if pipe.raw { "--rawfile" } else { "--slurpfile" }
     let shown = pipe.path.display_safe()
     let fd = try { std.sys.Fs.open_os(pipe.path, .Read)? } catch {
-        std.sys.IoError { kind, .. } => fail io("", "Bad JSON in ${opt} ${name} ${shown}: Could not open ${shown}: ${original.words_for(kind)}"),
+        std.sys.IoError { kind, .. } => fail io("", "Bad JSON in ${opt} ${name} ${shown}: Could not open ${shown}: ${engine.words_for(kind)}"),
     }
     defer { std.sys.Fs.close_quiet(move fd) }
     try { pipe_contents(fd, pipe.raw)? } catch {
@@ -519,7 +523,7 @@ priv fn parse_raw_args_from_depth(raw: [std.bytes.Bytes], depth_cap: u64) -> Cli
 priv fn filter_text(cfg: Cli) -> str needs { std.sys.Fs } fails { Fault } {
     if cfg.have_filter_file {
         try { std.sys.Fs.read_text_os(cfg.filter_path)? } catch {
-            std.sys.IoError { kind, .. } => fail io(cfg.filter_path.display_safe(), original.words_for(kind)),
+            std.sys.IoError { kind, .. } => fail io(cfg.filter_path.display_safe(), engine.words_for(kind)),
             std.Malformed { .. } => fail compile("the filter file is not UTF-8"),
         }
     } else if !cfg.have_filter { "." } else { cfg.filter.clone() }
@@ -562,7 +566,7 @@ priv fn run_source(
 
 /// After a parse error in a redirected file, puts the file back to where jq would leave it. jq
 /// reads a line at a time, 4,095 bytes at most, and stops at the end of the piece with the error.
-priv fn leave_rest(from: Option<i64>, msg: str) needs { std.sys.Stdio, original.HostSys } {
+priv fn leave_rest(from: Option<i64>, msg: str) needs { std.sys.Stdio, host.HostSys } {
     let .Some(start) = from else { return }
     let text: [u8] = msg
     let mark: u64 = std.bytes.find(text, 0u64, text.len, b" at line ")
@@ -576,7 +580,7 @@ priv fn leave_rest(from: Option<i64>, msg: str) needs { std.sys.Stdio, original.
     // Lines that end before the error, then the piece of the next line that holds it.
     let before: u64 = if line > 0u64 { line - 1u64 } else { 0u64 }
     let piece: u64 = if col == 0u64 { 0u64 } else { ((col - 1u64) / 4095u64 + 1u64) * 4095u64 }
-    let back: bool = try { let _ = original.HostSys.lseek(0i32, start, 0i32)?; true } catch { std.os.Errno { .. } => false }
+    let back: bool = try { let _ = host.HostSys.lseek(0i32, start, 0i32)?; true } catch { std.os.Errno { .. } => false }
     if !back { return }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
     let used: u64 = 0u64
@@ -598,10 +602,10 @@ priv fn leave_rest(from: Option<i64>, msg: str) needs { std.sys.Stdio, original.
         used += i
         if i < got || (before == 0u64 && taken >= piece) { break }
     }
-    let _ = try original.HostSys.lseek(0i32, start + used.to_i64(), 0i32)
+    let _ = try host.HostSys.lseek(0i32, start + used.to_i64(), 0i32)
 }
 
-priv fn run_cfg(move cfg: Cli, stack_bytes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, QueryHost, original.HostSys, std.tasks.Tasks } fails { Fault } {
+priv fn run_cfg(move cfg: Cli, stack_bytes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, QueryHost, host.HostSys, std.tasks.Tasks } fails { Fault } {
     let depth_cap = MAX_DOCUMENT_DEPTH
     if cfg.show is Show.Help {
         // Help is printed best-effort: jq still exits 0 when the help write itself is refused
@@ -661,12 +665,12 @@ priv fn run_cfg(move cfg: Cli, stack_bytes: u64) -> u8 needs { std.sys.Fs, std.s
     let opts: RunOptions = RunOptions { fmt, style, slurp, unbuffered, depth_cap }
     let ctx = make_ctx(move ast, opts)
     // Where a redirected file stands before anything is read from it.
-    let stdin_from: Option<i64> = if files.len() == 0u64 { try { .Some(original.HostSys.lseek(0i32, 0i64, 1i32)?) } catch { std.os.Errno { .. } => .None } } else { .None }
+    let stdin_from: Option<i64> = if files.len() == 0u64 { try { .Some(host.HostSys.lseek(0i32, 0i64, 1i32)?) } catch { std.os.Errno { .. } => .None } } else { .None }
     ctx.from_pipe = files.len() == 0u64 && stdin_from is .None
     ctx.to_terminal = std.sys.Stdio.is_tty(1)
-    ctx.to_file = try { let _ = original.HostSys.lseek(1i32, 0i64, 1i32)?; !ctx.to_terminal } catch { std.os.Errno { .. } => false }
+    ctx.to_file = try { let _ = host.HostSys.lseek(1i32, 0i64, 1i32)?; !ctx.to_terminal } catch { std.os.Errno { .. } => false }
     try {
-        // From here on failures are reported here, never retried by the original.
+        // From here on failures are reported here, never retried by the engine.
         if cfg.pipe_arg is .Some(pipe) {
             let value = read_pipe_arg(pipe, ctx.ast.vars[1].name)?
             observe_value_depth(mut ctx.ast, value)
@@ -741,9 +745,9 @@ priv fn report(f: Fault) -> u8 needs { std.sys.Stdio, QueryHost } {
     code
 }
 
-/// Runs a covered call, or answers `.None` for the original. A mistake on the command line or in
-/// the filter is found before any input is read, so the original can say it in its own words.
-priv fn exec_raw_words(raw: [std.bytes.Bytes], stack_bytes: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, QueryHost, original.HostSys, std.tasks.Tasks } {
+/// Runs a call that the fast paths cover, or answers `.None` for the engine. That is decided before any input is
+/// read, and a mistake on the command line or in the filter is left to the engine too, which has jq's words for it.
+priv fn exec_raw_words(raw: [std.bytes.Bytes], stack_bytes: u64) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, QueryHost, host.HostSys, std.tasks.Tasks } {
     if !plain_options(raw) { return .None }
     try {
         let cfg = parse_raw_args_from_depth(raw, MAX_DOCUMENT_DEPTH)?
@@ -755,16 +759,18 @@ priv fn exec_raw_words(raw: [std.bytes.Bytes], stack_bytes: u64) -> Option<u8> n
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, original.HostSys, std.tasks.Tasks = std.tasks.PoolTasks } {
-        original.HostSys.when_empty(b"jq: error: cannot allocate memory\n\x00", 134i32)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, host.HostSys, engine.Sys, engine.Libm, std.tasks.Tasks = std.tasks.PoolTasks } {
+        host.HostSys.when_empty(b"jq: error: cannot allocate memory\n\x00", 134i32)
         let argv = std.os.args_bytes()
-        if !original.switched_off() && std.os.target() is .Linux && original.fd_open(1i32) && original.fd_open(2i32) && original.stdin_readable() && original.at_ease(true, true) && !has_own_definitions() {
-            // Grow the main-thread stack before any query, then cap recursion by the bytes we
-            // really got: with `ulimit -Hs 8192` the kernel refuses the deep limit.
-            let stack_bytes: u64 = ensure_stack()
+        // Grow the main-thread stack before any query, then cap recursion by the bytes we
+        // really got: with `ulimit -Hs 8192` the kernel refuses the deep limit.
+        let stack_bytes: u64 = ensure_stack()
+        if std.os.target() is .Linux && host.fd_open(1i32) && host.fd_open(2i32) && host.stdin_readable() && host.at_ease(true, true) && !has_own_definitions() && std.sys.Env.var_bytes("JQ_COLORS") is .None {
             let status: Option<u8> = provide { CommandHost } { exec_raw_words(argv.view_of(), stack_bytes) }
             if status is .Some(code) { return code }
         }
-        original.run("jq", "BLOOD_JQ_ORIGINAL", argv)
+        let all: Vec<std.bytes.Bytes> = [std.os.argv0_bytes() ?? std.bytes.Bytes.new()]
+        for a in argv { all.push(a.clone()) }
+        engine.run(all)
     }
 }

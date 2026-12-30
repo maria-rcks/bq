@@ -693,9 +693,9 @@ priv const EXTENSIONS: [Spec; 2] = [
     Spec { kind: .RecurseDown, arity: 0 },
 ]
 
-/// Builtins the original answers. Some don't exist in 1.7.1, which says so in its own words;
+/// Builtins the engine answers. Some don't exist in 1.7.1, which says so in its own words;
 /// local time depends on the machine's zone; `bsearch`, `repeat`, `combinations` and `splits/2` depend on each step of jq's own definitions; and the math
-/// functions come from the C library, which can differ from ours in the last digit.
+/// functions come from the C library and from `engine/math.blood`.
 priv fn left_to_jq(name: str, count: u64) -> bool {
     let names: str = match count {
         0 => " localtime ltrim rtrim trim have_decnum have_literal_numbers toboolean leaf_paths acos acosh asin asinh atan atanh cbrt cos cosh exp exp10 exp2 expm1 gamma j0 j1 lgamma lgamma_r log log10 log1p log2 sin sinh tan tanh tgamma y0 y1 pow10 combinations ",

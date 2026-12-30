@@ -1,0 +1,656 @@
+/// Reads JSON as jq does, with its messages and the places it names (after `src/jv_parse.c`, MIT). [[Reader]]
+/// takes whole words at a time and can stop anywhere to wait for more. [[Stepper]] goes byte by byte, for
+/// `--stream` and `--seq`.
+namespace engine
+
+priv const DEEPEST_TEXT: u64 = 256
+priv const KEYS_KEPT: u64 = 256
+
+pub struct Reader {
+    /// What was read and may still be needed. `at` is how far it is used up.
+    pub raw: std.bytes.Bytes
+    pub at: u64
+    /// Whether nothing comes after `raw`.
+    pub last: bool
+    pub ended: bool
+    stack: Vec<V>
+    next: V
+    /// Lines and columns before `raw`.
+    lines: u64
+    cols: u64
+    /// Keys seen lately, because the same ones come again and again.
+    keys: Vec<V>
+    pub bom: u8
+    /// Whether a number or a word was ended by a bracket or a quote, which jq has taken with it then.
+    pub glued: bool
+    /// The second byte of the last word that had one: jq looks at it to tell what a lone `n` is.
+    second: u8
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { raw: std.bytes.Bytes.new(), at: 0, last: false, ended: false, stack: [], next: NONE, lines: 0, cols: 0, keys: [], bom: 0, glued: false, second: 0 }
+}
+
+/// What a step came to: a value, a mistake, the end, or that more text is needed.
+@derive(Copy, Eq)
+pub enum Came { Value, Wrong, End, More }
+
+/// Drops the text before `at`, and what lies before it stays counted.
+pub fn Reader.compact(mut r: Reader) {
+    if r.at == 0 { return }
+    let gone: [u8] = r.raw.view_range(0, r.at)
+    let n: u64 = std.bytes.count_byte(gone, '\n')
+    if n > 0 { r.lines += n; r.cols = r.at - 1 - (std.bytes.rfind_byte(gone, '\n') ?? 0) } else { r.cols += r.at }
+    r.raw.consume(r.at)
+    r.at = 0
+}
+
+pub fn Reader.wrong(mut r: Reader, mut h: Heap, what: str, end: u64, eof: bool) -> V {
+    let used: [u8] = r.raw.view_range(0, end)
+    let n: u64 = std.bytes.count_byte(used, '\n')
+    let line: u64 = r.lines + n + 1
+    let col: u64 = if n > 0 { end - 1 - (std.bytes.rfind_byte(used, '\n') ?? 0) } else { r.cols + end }
+    for v in r.stack { h.drop(v) }
+    r.stack.clear()
+    h.drop(r.next)
+    r.next = NONE
+    r.at = end
+    h.fail_with("$what${if eof { " at EOF" } else { "" }} at line $line, column $col")
+}
+
+@inline
+priv fn literal_byte(c: u8) -> bool { !(c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '[' || c == ',' || c == ']' || c == '{' || c == ':' || c == '}') }
+
+/// The value that the word `tok` is, [[NONE]] for none.
+pub fn Heap.literal(mut h: Heap, tok: [u8], mut word: bool) -> V {
+    word = true
+    if tok[0] == 't' { return if std.bytes.eq(tok, "true") { YES } else { NONE } }
+    if tok[0] == 'f' { return if std.bytes.eq(tok, "false") { NO } else { NONE } }
+    if tok[0] == 'n' && tok.len > 1 && tok[1] == 'u' { return if std.bytes.eq(tok, "null") { NIL } else { NONE } }
+    word = false
+    h.number(tok)
+}
+
+priv fn hex4(d: [u8], at: u64) -> i64 {
+    let r: i64 = 0
+    for i in at..at + 4 {
+        let c: u8 = d[i]
+        let n: u8 = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return -1 }
+        r = r * 16 + n.to_i64()
+    }
+    r
+}
+
+/// What stands between two quotes. `bad` says what is wrong with it.
+priv fn unescape(d: [u8], mut bad: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len)
+    let i: u64 = 0
+    while i < d.len {
+        let c: u8 = d[i]
+        i += 1
+        if c != '\\' {
+            if c < 0x20 { bad = "Invalid string: control characters from U+0000 through U+001F must be escaped"; return out }
+            out.push_byte(c)
+            continue
+        }
+        if i >= d.len { bad = "Expected escape character at end of string"; return out }
+        let e: u8 = d[i]
+        i += 1
+        if e == '\\' || e == '"' || e == '/' { out.push_byte(e) }
+        else if e == 'b' { out.push_byte(8) }
+        else if e == 'f' { out.push_byte(12) }
+        else if e == 't' { out.push_byte('\t') }
+        else if e == 'n' { out.push_byte('\n') }
+        else if e == 'r' { out.push_byte('\r') }
+        else if e == 'u' {
+            if i + 4 > d.len { bad = "Invalid \\uXXXX escape"; return out }
+            let x: i64 = hex4(d, i)
+            if x < 0 { bad = "Invalid characters in \\uXXXX escape"; return out }
+            i += 4
+            if x >= 0xd800 && x <= 0xdbff {
+                let y: i64 = if i + 6 <= d.len && d[i] == '\\' && d[i + 1] == 'u' { hex4(d, i + 2) } else { -1 }
+                if y < 0xdc00 || y > 0xdfff { bad = "Invalid \\uXXXX\\uXXXX surrogate pair escape"; return out }
+                i += 6
+                x = 0x10000 + ((x - 0xd800) << 10) + (y - 0xdc00)
+            }
+            // A half that stands alone becomes three bytes that are no character, and three signs for that.
+            if x >= 0xdc00 && x <= 0xdfff { out.push_byte(0xed); out.push_byte((0x80 + ((x >> 6) & 0x3f)).to_u8()); out.push_byte((0x80 + (x & 0x3f)).to_u8()) }
+            else { let _ = out.push_scalar(x.to_u32()) }
+        } else { bad = "Invalid escape"; return out }
+    }
+    out
+}
+
+/// The text `d`, which may be a key that was seen before.
+pub fn Reader.key(mut r: Reader, mut h: Heap, d: [u8]) -> V {
+    if d.len == 0 || d.len > 23 { return h.text_of(d) }
+    if r.keys.is_empty() { r.keys = Vec.filled(KEYS_KEPT, NONE) }
+    let at: u64 = (d[0].to_u64() * 31 + d[d.len - 1].to_u64() * 7 + d[d.len / 2].to_u64() * 3 + d.len) % KEYS_KEPT
+    let k: V = r.keys[at]
+    if k.kind == STRING && std.bytes.eq(h.bytes_of(k), d) { return h.keep(k) }
+    let t: V = h.text_of(d)
+    h.drop(k)
+    r.keys[at] = h.keep(t)
+    t
+}
+
+/// Goes on reading until there is a value, which `out` gets, or something else to tell. A mistake is in
+/// `out` as an invalid value with its message.
+pub fn Reader.step(mut r: Reader, mut h: Heap, mut out: V) -> Came {
+    if r.ended { return .End }
+    r.glued = false
+    if r.bom < 3 {
+        while r.at < r.raw.len() && r.bom < 3 {
+            let c: u8 = r.raw.byte(r.at)
+            let want: u8 = if r.bom == 0 { 0xef } else if r.bom == 1 { 0xbb } else { 0xbf }
+            if c == want { r.at += 1; r.bom += 1; if r.bom == 3 { r.raw.consume(r.at); r.at = 0 } }
+            else if r.bom == 0 { r.bom = 3 } else { r.bom = 9 }
+        }
+        if r.bom < 3 && !r.last { return .More }
+        if r.bom < 3 && r.bom > 0 { r.raw.consume(r.at); r.at = 0 }
+    }
+    if r.bom == 9 { out = h.fail_with("Malformed BOM"); return .Wrong }
+    let i: u64 = r.at
+    let n: u64 = r.raw.len()
+    loop {
+        while i < n {
+            let c: u8 = r.raw.byte(i)
+            if c == ' ' || c == '\n' || c == '\t' || c == '\r' { i += 1 } else { break }
+        }
+        if i >= n {
+            r.at = n
+            if !r.last { return .More }
+            r.ended = true
+            if r.stack.len() != 0 { out = r.wrong(mut h, "Unfinished JSON term", n, true); return .Wrong }
+            if r.next.kind != INVALID { out = r.next; r.next = NONE; return .Value }
+            return .End
+        }
+        let c: u8 = r.raw.byte(i)
+        let depth: u64 = r.stack.len()
+        let v: V = NONE
+        if c == '"' {
+            let k: u64 = i + 1
+            let plain: bool = true
+            let d: [u8] = r.raw.view_of()
+            loop {
+                k = std.bytes.find_byte2(d, k, n, '"', '\\')
+                if k >= n || d[k] == '"' { break }
+                plain = false
+                k += 2
+                if k > n { k = n; break }
+            }
+            if k >= n {
+                if !r.last { r.at = i; return .More }
+                r.ended = true
+                out = r.wrong(mut h, "Unfinished string", n, true)
+                return .Wrong
+            }
+            let inner: [u8] = d[i + 1..k]
+            let bad: str = ""
+            if plain && !has_control(inner) {
+                v = if depth > 0 && r.next.kind == INVALID && r.stack[depth - 1].kind == OBJECT { r.key(mut h, inner.to_vec()) } else { h.text_of(inner) }
+            } else {
+                let b: std.bytes.Bytes = unescape(inner, mut bad)
+                if bad.is_empty() { v = h.text_of(b.view_of()) }
+            }
+            if inner.len > 1 { r.second = inner[1] }
+            i = k + 1
+            if !bad.is_empty() { out = r.wrong(mut h, bad, i, false); return .Wrong }
+            if r.next.kind != INVALID { h.drop(v); out = r.wrong(mut h, "Expected separator between values", i, false); return .Wrong }
+            r.next = v
+        } else if literal_byte(c) {
+            let k: u64 = i + 1
+            let d: [u8] = r.raw.view_of()
+            while k < n && literal_byte(d[k]) { k += 1 }
+            if k >= n && !r.last { r.at = i; return .More }
+            let word: bool = false
+            v = h.literal(d[i..k], mut word)
+            if k > i + 1 { r.second = d[i + 1] } else if c == 'n' { word = r.second == 'u' } else if !word { r.second = 0 }
+            if v.kind == INVALID {
+                if k >= n { r.ended = true }
+                out = r.wrong(mut h, if word { "Invalid literal" } else { "Invalid numeric literal" }, if k >= n { n } else { k + 1 }, k >= n)
+                return .Wrong
+            }
+            if r.next.kind != INVALID {
+                h.drop(v)
+                if k >= n { r.ended = true }
+                out = r.wrong(mut h, "Expected separator between values", if k >= n { n } else { k + 1 }, k >= n)
+                return .Wrong
+            }
+            r.next = v
+            i = k
+            if depth == 0 && k < n {
+                // What ends the word belongs to it, so a bracket that closes nothing spoils the value too.
+                let e: u8 = d[k]
+                if e == ']' || e == '}' || e == ':' || e == ',' {
+                    out = r.wrong(mut h, if e == ']' { "Unmatched ']'" } else if e == '}' { "Unmatched '}'" } else if e == ':' { "Expected string key before ':'" } else { "Expected value before ','" }, k + 1, false)
+                    return .Wrong
+                }
+                if e == ' ' || e == '\n' || e == '\t' || e == '\r' { i = k + 1 } else { r.glued = true }
+            }
+        } else {
+            i += 1
+            let top: u8 = if depth > 0 { r.stack[depth - 1].kind } else { 0u8 }
+            let bad: str = ""
+            if c == '[' || c == '{' {
+                if depth >= DEEPEST_TEXT { bad = "Exceeds depth limit for parsing" }
+                else if r.next.kind != INVALID { bad = "Expected separator between values" }
+                else { r.stack.push(if c == '[' { h.array() } else { h.object() }); continue }
+            } else if c == ':' {
+                if r.next.kind == INVALID { bad = "Expected string key before ':'" }
+                else if top != OBJECT { bad = "':' not as part of an object" }
+                else if r.next.kind != STRING { bad = "Object keys must be strings" }
+                else { r.stack.push(r.next); r.next = NONE; continue }
+            } else if c == ',' {
+                if r.next.kind == INVALID { bad = "Expected value before ','" }
+                else if depth == 0 { bad = "',' not as part of an object or array" }
+                else if top == ARRAY { r.stack[depth - 1] = h.append(r.stack[depth - 1], r.next); r.next = NONE; continue }
+                else if top == STRING {
+                    r.stack[depth - 2] = h.put(r.stack[depth - 2], r.stack[depth - 1], r.next)
+                    r.stack.truncate(depth - 1)
+                    r.next = NONE
+                    continue
+                } else { bad = "Objects must consist of key:value pairs" }
+            } else if c == ']' {
+                if top != ARRAY { bad = "Unmatched ']'" }
+                else if r.next.kind == INVALID && r.stack[depth - 1].len != 0 { bad = "Expected another array element" }
+                else {
+                    r.next = if r.next.kind != INVALID { h.append(r.stack[depth - 1], r.next) } else { r.stack[depth - 1] }
+                    r.stack.truncate(depth - 1)
+                }
+            } else {
+                if depth == 0 { bad = "Unmatched '}'" }
+                else if r.next.kind != INVALID {
+                    if top != STRING { bad = "Objects must consist of key:value pairs" } else {
+                        r.next = h.put(r.stack[depth - 2], r.stack[depth - 1], r.next)
+                        r.stack.truncate(depth - 2)
+                    }
+                } else if top != OBJECT { bad = "Unmatched '}'" }
+                else if h.objs[r.stack[depth - 1].bits].live != 0 { bad = "Expected another key-value pair" }
+                else { r.next = r.stack[depth - 1]; r.stack.truncate(depth - 1) }
+            }
+            if !bad.is_empty() { out = r.wrong(mut h, bad, i, false); return .Wrong }
+        }
+        if r.stack.len() == 0 && r.next.kind != INVALID {
+            r.at = i
+            if i >= n && r.last && !(c == '"' || c == ']' || c == '}') { r.ended = true }
+            out = r.next
+            r.next = NONE
+            return .Value
+        }
+    }
+}
+
+@inline
+priv fn has_control(d: [u8]) -> bool {
+    let low: u8 = 0xff
+    for c in d { if c < low { low = c } }
+    low < 0x20
+}
+
+/// The one value in `text`, or what is wrong with it.
+pub fn Heap.parse_text(mut h: Heap, text: [u8]) -> V {
+    let r: Reader = Reader.new()
+    r.raw.push_bytes(text)
+    r.last = true
+    let v: V = NONE
+    let msg: V = NONE
+    let came: Came = r.step(mut h, mut v)
+    if came is .End { msg = h.text("Expected JSON value") }
+    else if came is .Wrong { msg = h.msg_of(v) }
+    else {
+        let more: V = NONE
+        let then: Came = r.step(mut h, mut more)
+        if then is .Value { h.drop(more); h.drop(v); msg = h.text("Unexpected extra JSON values") }
+        else if then is .Wrong { h.drop(v); msg = h.msg_of(more) }
+    }
+    for k in r.keys { h.drop(k) }
+    if msg.kind == INVALID { return v }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(h.bytes_of(msg))
+    h.drop(msg)
+    out.push_str(" (while parsing '")
+    out.push_bytes(text[0..std.bytes.find_byte(text, 0, text.len, 0)])
+    out.push_str("')")
+    h.fail_bytes(out)
+}
+
+// Byte by byte.
+
+/// What came last, for `--stream`.
+priv const L_NONE: u8 = 0
+priv const L_VALUE: u8 = 'V'
+
+priv const NORMAL: u8 = 0
+priv const IN_STRING: u8 = 1
+priv const ESCAPED: u8 = 2
+priv const WAITING: u8 = 3
+
+pub struct Stepper {
+    pub buf: std.bytes.Bytes
+    pub at: u64
+    pub partial: bool
+    pub have: bool
+    eof: bool
+    stream: bool
+    tells: bool
+    seq: bool
+    stack: Vec<V>
+    /// In a stream, how deep it is.
+    depth: u64
+    path: V
+    last: u8
+    output: V
+    next: V
+    token: std.bytes.Bytes
+    line: u64
+    col: u64
+    st: u8
+    after_space: bool
+    bom: u8
+}
+
+pub fn Stepper.new(mut h: Heap, stream: bool, tells: bool, seq: bool) -> Stepper {
+    Stepper { buf: std.bytes.Bytes.new(), at: 0, partial: false, have: false, eof: false, stream, tells, seq, stack: [], depth: 0,
+        path: if stream { h.array() } else { NONE }, last: L_NONE, output: NONE, next: NONE, token: std.bytes.Bytes.new(), line: 1, col: 0,
+        st: if seq { WAITING } else { NORMAL }, after_space: false, bom: 0 }
+}
+
+pub fn Stepper.feed(mut p: Stepper, given: [u8], partial: bool) {
+    let d: [u8] = given
+    while d.len > 0 && p.bom < 3 {
+        let want: u8 = if p.bom == 0 { 0xef } else if p.bom == 1 { 0xbb } else { 0xbf }
+        if d[0] == want { d = d[1..d.len]; p.bom += 1 } else { p.bom = if p.bom == 0 { 3 } else { 9 } }
+    }
+    p.buf.clear()
+    p.buf.push_bytes(d)
+    p.at = 0
+    p.partial = partial
+    p.have = true
+}
+
+pub fn Stepper.left(p: Stepper) -> u64 { if p.have { p.buf.len() - p.at } else { 0 } }
+
+pub fn Stepper.reset(mut p: Stepper, mut h: Heap) {
+    if p.stream { h.drop(p.path); p.path = h.array(); p.depth = 0 }
+    p.last = L_NONE
+    h.drop(p.output); p.output = NONE
+    h.drop(p.next); p.next = NONE
+    for v in p.stack { h.drop(v) }
+    p.stack.clear()
+    p.token.clear()
+    p.st = NORMAL
+}
+
+pub fn Stepper.value(mut p: Stepper, mut h: Heap, v: V) -> str {
+    if p.next.kind != INVALID || (p.stream && p.last == L_VALUE) { h.drop(v); return "Expected separator between values" }
+    if p.stream { p.last = if p.depth > 0 { L_VALUE } else { L_NONE } }
+    p.next = v
+    ""
+}
+
+pub fn Stepper.check_literal(mut p: Stepper, mut h: Heap) -> str {
+    if p.token.len() == 0 { return "" }
+    let word: bool = false
+    let v: V = h.literal(p.token.view_of(), mut word)
+    if v.kind == INVALID { return if word { "Invalid literal" } else { "Invalid numeric literal" } }
+    let bad: str = p.value(mut h, v)
+    if bad.is_empty() { p.token.clear() }
+    move bad
+}
+
+pub fn Stepper.token_plain(mut p: Stepper, mut h: Heap, c: u8) -> str {
+    let depth: u64 = p.stack.len()
+    let top: u8 = if depth > 0 { p.stack[depth - 1].kind } else { 0u8 }
+    if c == '[' || c == '{' {
+        if depth >= DEEPEST_TEXT { return "Exceeds depth limit for parsing" }
+        if p.next.kind != INVALID { return "Expected separator between values" }
+        p.stack.push(if c == '[' { h.array() } else { h.object() })
+    } else if c == ':' {
+        if p.next.kind == INVALID { return "Expected string key before ':'" }
+        if top != OBJECT { return "':' not as part of an object" }
+        if p.next.kind != STRING { return "Object keys must be strings" }
+        p.stack.push(p.next)
+        p.next = NONE
+    } else if c == ',' {
+        if p.next.kind == INVALID { return "Expected value before ','" }
+        if depth == 0 { return "',' not as part of an object or array" }
+        if top == ARRAY { p.stack[depth - 1] = h.append(p.stack[depth - 1], p.next) }
+        else if top == STRING { p.stack[depth - 2] = h.put(p.stack[depth - 2], p.stack[depth - 1], p.next); p.stack.truncate(depth - 1) }
+        else { return "Objects must consist of key:value pairs" }
+        p.next = NONE
+    } else if c == ']' {
+        if top != ARRAY { return "Unmatched ']'" }
+        if p.next.kind != INVALID { p.stack[depth - 1] = h.append(p.stack[depth - 1], p.next) }
+        else if p.stack[depth - 1].len != 0 { return "Expected another array element" }
+        p.next = p.stack[depth - 1]
+        p.stack.truncate(depth - 1)
+    } else {
+        if depth == 0 { return "Unmatched '}'" }
+        if p.next.kind != INVALID {
+            if top != STRING { return "Objects must consist of key:value pairs" }
+            p.next = h.put(p.stack[depth - 2], p.stack[depth - 1], p.next)
+            p.stack.truncate(depth - 2)
+        } else {
+            if top != OBJECT { return "Unmatched '}'" }
+            if h.objs[p.stack[depth - 1].bits].live != 0 { return "Expected another key-value pair" }
+            p.next = p.stack[depth - 1]
+            p.stack.truncate(depth - 1)
+        }
+    }
+    ""
+}
+
+/// `[path]`, or `[path, value]`, and with `closes` a third item that asks for `[path]` once more.
+pub fn Stepper.event(p: Stepper, mut h: Heap, v: V, closes: bool) -> V {
+    let a: V = h.array()
+    a = h.append(a, h.keep(p.path))
+    if v.kind != INVALID { a = h.append(a, v) }
+    if closes { a = h.append(a, YES) }
+    a
+}
+
+pub fn Stepper.token_stream(mut p: Stepper, mut h: Heap, c: u8) -> str {
+    let k: u8 = if p.depth > 0 { h.at(p.path, p.depth - 1).kind } else { 0u8 }
+    if c == '[' {
+        if p.next.kind != INVALID { return "Expected a separator between values" }
+        if p.last == '{' { return "Expected string key after '{', not '['" }
+        if p.last == ',' && k != NUMBER { return "Expected string key after ',' in object, not '['" }
+        p.path = h.append(p.path, num(0.0))
+        p.last = '['
+        p.depth += 1
+    } else if c == '{' {
+        if p.last == L_VALUE { return "Expected a separator between values" }
+        if p.last == '{' { return "Expected string key after '{', not '{'" }
+        if p.last == ',' && k != NUMBER { return "Expected string key after ',' in object, not '{'" }
+        p.path = h.append(p.path, NIL)
+        p.last = '{'
+        p.depth += 1
+    } else if c == ':' {
+        if p.depth == 0 || k == NUMBER { return "':' not as part of an object" }
+        if p.next.kind == INVALID || p.last == L_NONE { return "Expected string key before ':'" }
+        if p.next.kind != STRING { return "Object keys must be strings" }
+        if p.last != L_VALUE { return "':' should follow a key" }
+        p.last = ':'
+        p.path = h.set_at(p.path, (p.depth - 1).to_i64(), p.next)
+        p.next = NONE
+    } else if c == ',' {
+        if p.last != L_VALUE { return "Expected value before ','" }
+        if p.depth == 0 { return "',' not as part of an object or array" }
+        if k != NUMBER && k != STRING { return "Objects must consist of key:value pairs" }
+        let then: V = if k == NUMBER { num(h.f64_of(h.at(p.path, p.depth - 1)) + 1.0) } else { NIL }
+        if p.next.kind != INVALID { let v: V = p.next; p.next = NONE; h.drop(p.output); p.output = p.event(mut h, v, false) }
+        p.path = h.set_at(p.path, (p.depth - 1).to_i64(), then)
+        p.last = ','
+    } else {
+        let list: bool = c == ']'
+        if p.depth == 0 { return if list { "Unmatched ']' at the top-level" } else { "Unmatched '}' at the top-level" } }
+        if p.last == ',' { return if list { "Expected another array element" } else { "Expected another key:value pair" } }
+        if list && k != NUMBER { return "Unmatched ']' in the middle of an object" }
+        if !list && k == NUMBER { return "Unmatched '}' in the middle of an array" }
+        let opened: u8 = if list { '[' } else { '{' }
+        if p.next.kind != INVALID {
+            if !list && k != STRING { return "Objects must consist of key:value pairs" }
+            let v: V = p.next
+            p.next = NONE
+            h.drop(p.output)
+            p.output = p.event(mut h, v, true)
+        } else if list {
+            if p.last != '[' { h.drop(p.output); p.output = p.event(mut h, NONE, false) }
+        } else {
+            if p.last == ':' { return "Missing value in key:value pair" }
+            if p.last == '[' { return "Unmatched '}' in the middle of an array" }
+            if p.last != L_VALUE && p.last != '{' { return "Unmatched '}'" }
+            if p.last != '{' { h.drop(p.output); p.output = p.event(mut h, NONE, false) }
+        }
+        p.depth -= 1
+        p.path = h.slice(p.path, 0, p.depth)
+        if p.last == opened { h.drop(p.output); let e: V = if list { h.array() } else { h.object() }; p.output = p.event(mut h, e, false) }
+        p.last = if p.depth == 0 { L_NONE } else { L_VALUE }
+    }
+    ""
+}
+
+pub fn Stepper.done(mut p: Stepper, mut h: Heap, mut out: V) -> bool {
+    if !p.stream {
+        if p.stack.len() != 0 || p.next.kind == INVALID { return false }
+        out = p.next
+        p.next = NONE
+        return true
+    }
+    if p.depth == 0 && p.next.kind != INVALID {
+        let v: V = p.next
+        p.next = NONE
+        out = p.event(mut h, v, false)
+        return true
+    }
+    if p.output.kind == INVALID { return false }
+    if p.output.len > 2 {
+        out = h.slice(h.keep(p.output), 0, 2)
+        p.output = h.slice(p.output, 0, 1)
+    } else { out = p.output; p.output = NONE }
+    true
+}
+
+pub fn Stepper.cut_off(p: Stepper) -> bool {
+    let k: u8 = p.next.kind
+    if p.stream { return p.depth > 0 || k == NUMBER || k == TRUE || k == FALSE || k == NULL }
+    !p.after_space && (p.stack.len() > 0 || p.token.len() > 0 || k == NUMBER)
+}
+
+pub fn Stepper.top_number(p: Stepper) -> bool { (if p.stream { p.depth == 0 } else { p.stack.len() == 0 }) && p.next.kind == NUMBER }
+
+/// One byte further. `got` says whether that made a value, or with `--seq` that a text is over.
+pub fn Stepper.scan(mut p: Stepper, mut h: Heap, c: u8, mut out: V, mut got: bool) -> str {
+    p.col += 1
+    if c == '\n' { p.line += 1; p.col = 0 }
+    if p.seq && c == 0x1e {
+        if p.cut_off() {
+            let bad: str = p.check_literal(mut h)
+            return if bad.is_empty() && p.top_number() { "Potentially truncated top-level numeric value" } else { "Truncated value" }
+        }
+        let bad: str = p.check_literal(mut h)
+        if !bad.is_empty() { return move bad }
+        got = true
+        if p.st == NORMAL && p.done(mut h, mut out) { return "" }
+        p.reset(mut h)
+        out = NONE
+        return ""
+    }
+    p.after_space = false
+    if p.st == NORMAL {
+        let space: bool = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+        if space { p.after_space = true }
+        if literal_byte(c) { p.token.push_byte(c) } else {
+            let bad: str = p.check_literal(mut h)
+            if !bad.is_empty() { return move bad }
+            if p.done(mut h, mut out) { got = true }
+            if c == '"' { p.st = IN_STRING }
+            else if !space {
+                let wrong: str = if p.stream { p.token_stream(mut h, c) } else { p.token_plain(mut h, c) }
+                if !wrong.is_empty() { return move wrong }
+            }
+        }
+        if p.done(mut h, mut out) { got = true }
+    } else if c == '"' && p.st == IN_STRING {
+        let bad: str = ""
+        let b: std.bytes.Bytes = unescape(p.token.view_of(), mut bad)
+        if !bad.is_empty() { return move bad }
+        let v: V = h.text_of(b.view_of())
+        let wrong: str = p.value(mut h, v)
+        if !wrong.is_empty() { return move wrong }
+        p.token.clear()
+        p.st = NORMAL
+        if p.done(mut h, mut out) { got = true }
+    } else {
+        p.token.push_byte(c)
+        p.st = if c == '\\' && p.st == IN_STRING { ESCAPED } else { IN_STRING }
+    }
+    ""
+}
+
+pub fn Stepper.tell(p: Stepper, mut h: Heap, msg: str) -> V {
+    let t: V = h.text(msg.clone())
+    if !p.tells { return h.fail(t) }
+    let a: V = h.array()
+    a = h.append(a, t)
+    h.append(a, h.keep(p.path))
+}
+
+/// The next value; an invalid one with a message for a mistake, without one when more is needed or all is read.
+pub fn Stepper.take(mut p: Stepper, mut h: Heap) -> V {
+    if p.eof || !p.have { return NONE }
+    if p.bom == 9 {
+        if !p.seq { return h.fail_with("Malformed BOM") }
+        p.reset(mut h)
+    }
+    let out: V = NONE
+    if p.stream && p.done(mut h, mut out) { return out }
+    while p.at < p.buf.len() {
+        let c: u8 = p.buf.byte(p.at)
+        p.at += 1
+        if p.st == WAITING {
+            if c == '\n' { p.line += 1; p.col = 0 } else { p.col += 1 }
+            if c == 0x1e { p.st = NORMAL }
+            continue
+        }
+        let got: bool = false
+        let bad: str = p.scan(mut h, c, mut out, mut got)
+        if bad.is_empty() { if got { return out }; continue }
+        h.drop(out)
+        if c != 0x1e && p.seq {
+            let e: V = p.tell(mut h, "$bad at line ${p.line}, column ${p.col} (need RS to resync)")
+            p.reset(mut h)
+            // jq forgets here that it wanted to wait.
+            return e
+        }
+        let e: V = p.tell(mut h, "$bad at line ${p.line}, column ${p.col}")
+        p.reset(mut h)
+        if !p.seq { p.have = false }
+        return e
+    }
+    if p.partial { return NONE }
+    p.eof = true
+    let bad: str = ""
+    if p.st == WAITING { return p.tell(mut h, "Unfinished abandoned text at EOF at line ${p.line}, column ${p.col}") }
+    if p.st != NORMAL { bad = "Unfinished string" } else {
+        bad = p.check_literal(mut h)
+        if bad.is_empty() && (p.stack.len() != 0 || (p.stream && p.depth != 0)) { bad = "Unfinished JSON term" }
+    }
+    if !bad.is_empty() {
+        let e: V = p.tell(mut h, "$bad at EOF at line ${p.line}, column ${p.col}")
+        p.reset(mut h)
+        p.st = WAITING
+        return e
+    }
+    let v: V = p.next
+    p.next = NONE
+    if p.stream && v.kind != INVALID { v = p.event(mut h, v, false) }
+    if p.seq && !p.after_space && v.kind == NUMBER {
+        h.drop(v)
+        return p.tell(mut h, "Potentially truncated top-level numeric value at EOF at line ${p.line}, column ${p.col}")
+    }
+    v
+}
+
+pub fn Reader.keys_kept(r: Reader) -> Vec<V> { r.keys.clone() }

@@ -1167,13 +1167,13 @@ priv fn read_stdin(mut c: Cursor, mut ctx: Ctx) needs { std.sys.Fs, std.sys.Stdi
     try {
         read_json_loop(none, true, false, 0u64, 0u64, 0u64, .None, mut c, mut ctx)?
     } catch {
-        std.sys.IoError { kind, .. } => fail io("<stdin>", original.words_for(kind)),
+        std.sys.IoError { kind, .. } => fail io("<stdin>", engine.words_for(kind)),
         _ => ?,
     }
 }
 
 priv fn open_input(path: std.path.OsPath) -> std.os.Fd needs { std.sys.Fs } fails { Fault } {
-    try { std.sys.Fs.open_os(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { kind, .. } => fail io(path.display_safe(), original.words_for(kind)) }
+    try { std.sys.Fs.open_os(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { kind, .. } => fail io(path.display_safe(), engine.words_for(kind)) }
 }
 
 /// Reads one file (or FIFO/pipe) to its end, one chunk at a time; the descriptor closes on
@@ -1332,7 +1332,7 @@ priv fn raw_stream_stdin(mut ctx: Ctx, mut rest: std.bytes.Bytes, mut whole: std
     try {
         raw_stream_loop(none, mut ctx, mut rest, mut whole)?
     } catch {
-        std.sys.IoError { kind, .. } => fail io("<stdin>", original.words_for(kind)),
+        std.sys.IoError { kind, .. } => fail io("<stdin>", engine.words_for(kind)),
         _ => ?,
     }
 }

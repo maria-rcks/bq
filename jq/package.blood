@@ -4,7 +4,8 @@ Package {
     src: "."
     entry: "jq.main"
     deps: [
-        Dep { name: "original", allow_ffi: true }
+        Dep { name: "host", allow_ffi: true }
+        Dep { name: "engine", allow_ffi: true }
         Dep { name: "regex", source: .Blood, caps: [] }
     ]
     ffi: Ffi {}

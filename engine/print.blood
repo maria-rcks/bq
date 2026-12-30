@@ -1,0 +1,166 @@
+/// Writes JSON as jq does (after `src/jv_print.c`, MIT).
+namespace engine
+
+priv const DEEPEST_PRINTED: u64 = 256
+
+/// How values are written. `indent` is a number of spaces, 8 for a tab, and 0 for all on one line.
+pub struct Style {
+    pub indent: u8 = 0
+    pub ascii: bool = false
+    pub sorted: bool = false
+    /// The colours by kind, and of an object's keys last. None at all when it is empty.
+    pub colors: Vec<str> = []
+}
+
+pub fn push_json_text(mut out: std.bytes.Bytes, s: str, ascii: bool) {
+    let d: [u8] = s
+    out.push_byte('"')
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len {
+        let c: u8 = d[i]
+        if c >= 0x20 && c != '"' && c != '\\' && c != 0x7f && (c < 0x80 || !ascii) { i += 1; continue }
+        out.push_bytes(d[from..i])
+        if c >= 0x80 {
+            let cp: u32 = next_char(d, mut i)
+            if cp > 0xffff {
+                let x: u32 = cp - 0x10000
+                push_u(mut out, 0xd800 | (x >> 10))
+                push_u(mut out, 0xdc00 | (x & 0x3ff))
+            } else { push_u(mut out, cp) }
+            from = i
+            continue
+        }
+        if c == '"' || c == '\\' { out.push_byte('\\'); out.push_byte(c) }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == 8 { out.push_str("\\b") }
+        else if c == 12 { out.push_str("\\f") }
+        else { push_u(mut out, c.to_u32()) }
+        i += 1
+        from = i
+    }
+    out.push_bytes(d[from..d.len])
+    out.push_byte('"')
+}
+
+priv fn push_u(mut out: std.bytes.Bytes, c: u32) { out.push_str("\\u"); out.push_hex(c.to_u64(), 4, .Lower) }
+
+@inline
+priv fn new_line(mut out: std.bytes.Bytes, s: Style, level: u64) {
+    if s.indent == 0 { return }
+    out.push_byte('\n')
+    if s.indent == 8 { for _ in 0..level { out.push_byte('\t') } } else { for _ in 0..level * s.indent.to_u64() { out.push_byte(' ') } }
+}
+
+pub fn Heap.push_json(mut h: Heap, mut out: std.bytes.Bytes, v: V, s: Style, level: u64) {
+    let paint: bool = s.colors.len() > 0
+    if paint { out.push_str(s.colors[(v.kind - 1).to_u64()]) }
+    if level > DEEPEST_PRINTED { out.push_str("<skipped: too deep>") }
+    else if v.kind == NUMBER { if h.is_nan(v) { h.push_json(mut out, NIL, s, level) } else { h.push_number(mut out, v) } }
+    else if v.kind == STRING { push_json_text(mut out, h.str_of(v), s.ascii) }
+    else if v.kind == NULL { out.push_str("null") }
+    else if v.kind == TRUE { out.push_str("true") }
+    else if v.kind == FALSE { out.push_str("false") }
+    else if v.kind == ARRAY {
+        if v.len == 0 { out.push_str("[]") } else {
+            let color: str = if paint { s.colors[5].clone() } else { "" }
+            out.push_byte('[')
+            new_line(mut out, s, level + 1)
+            for i in 0..v.len.to_u64() {
+                if i > 0 { out.push_byte(','); new_line(mut out, s, level + 1) }
+                h.push_json(mut out, h.at(v, i), s, level + 1)
+                out.push_str(color)
+            }
+            new_line(mut out, s, level)
+            out.push_str(color)
+            out.push_byte(']')
+        }
+    } else if v.kind == OBJECT {
+        if h.objs[v.bits].live == 0 { out.push_str("{}") } else {
+            let color: str = if paint { s.colors[6].clone() } else { "" }
+            out.push_byte('{')
+            new_line(mut out, s, level + 1)
+            let first: bool = true
+            let keys: Vec<V> = if s.sorted { h.sorted_keys(v) } else { [] }
+            let n: u64 = if s.sorted { keys.len() } else { h.slots_of(v) }
+            for i in 0..n {
+                let key: V = NIL
+                let val: V = NIL
+                if s.sorted { key = keys[i]; val = h.look(v, key) } else {
+                    let slot: Slot = h.slot(v, i)
+                    if slot.key == NOWHERE { continue }
+                    key = key_of(slot)
+                    val = slot.val
+                }
+                if !first { out.push_byte(','); new_line(mut out, s, level + 1) }
+                first = false
+                if paint { out.push_str("\x1b[0m"); out.push_str(s.colors[7]) }
+                push_json_text(mut out, h.str_of(key), s.ascii)
+                if paint { out.push_str("\x1b[0m"); out.push_str(color) }
+                out.push_byte(':')
+                if s.indent != 0 { out.push_byte(' ') }
+                if paint { out.push_str("\x1b[0m") }
+                h.push_json(mut out, val, s, level + 1)
+                out.push_str(color)
+            }
+            new_line(mut out, s, level)
+            if paint { out.push_str(color) }
+            out.push_byte('}')
+        }
+    }
+    if paint { out.push_str("\x1b[0m") }
+}
+
+pub fn Heap.to_json(mut h: Heap, v: V) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    h.push_json(mut out, v, Style {}, 0)
+    out
+}
+
+pub fn Heap.json_text(mut h: Heap, v: V) -> V {
+    let b: std.bytes.Bytes = h.to_json(v)
+    if b.len() >= LONGEST_TEXT { return h.fail_with("String too long") }
+    h.text(b.into_str_lossy())
+}
+
+/// `v` as a message quotes it, in a buffer of `room` bytes as C has it: one is for the end, and `...` shows
+/// that something is missing.
+pub fn Heap.push_short(mut h: Heap, mut out: std.bytes.Bytes, v: V, room: u64) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if v.kind == STRING && h.str_of(v).len() > room {
+        let t: V = h.cut_text(v, 0, room.to_i64())
+        push_json_text(mut b, h.str_of(t), false)
+        h.drop(t)
+    } else { h.push_start(mut b, v, room + 1) }
+    let d: [u8] = b.view_of()
+    if d.len <= room - 1 { out.push_bytes(d) } else { out.push_bytes(d[0..room - 4]); out.push_str("...") }
+}
+
+/// The first `room` bytes of `v` and perhaps some more: an error about a large value shouldn't write it all.
+pub fn Heap.push_start(mut h: Heap, mut out: std.bytes.Bytes, v: V, room: u64) {
+    if v.kind == ARRAY && v.len > 0 {
+        out.push_byte('[')
+        for i in 0..v.len.to_u64() {
+            if i > 0 { out.push_byte(',') }
+            if out.len() > room { return }
+            h.push_start(mut out, h.at(v, i), room)
+        }
+        out.push_byte(']')
+    } else if v.kind == OBJECT && h.objs[v.bits].live > 0 {
+        out.push_byte('{')
+        let first: bool = true
+        for i in 0..h.slots_of(v) {
+            let s: Slot = h.slot(v, i)
+            if s.key == NOWHERE { continue }
+            if !first { out.push_byte(',') }
+            first = false
+            if out.len() > room { return }
+            push_json_text(mut out, h.str_of(key_of(s)), false)
+            out.push_byte(':')
+            h.push_start(mut out, s.val, room)
+        }
+        out.push_byte('}')
+    } else { h.push_json(mut out, v, Style {}, 0) }
+}

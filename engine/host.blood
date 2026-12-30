@@ -1,0 +1,96 @@
+/// What the engine asks of the system and of the C library's mathematics.
+namespace engine
+
+pub extern service Sys {
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 fails { std.os.Errno } = "write";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open";
+    fn fstat(fd: i32, @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "fstat";
+    fn stat(@ptr path: [u8], @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "stat";
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn realpath(@ptr path: [u8], @ptr mut into: [u8]) -> u64 = "realpath";
+    fn gettimeofday(@ptr mut into: [i64], zone: u64) -> i32 = "gettimeofday";
+}
+
+pub extern service Libm {
+    fn acos(x: f64) -> f64 = "acos";
+    fn acosh(x: f64) -> f64 = "acosh";
+    fn asin(x: f64) -> f64 = "asin";
+    fn asinh(x: f64) -> f64 = "asinh";
+    fn atan(x: f64) -> f64 = "atan";
+    fn atanh(x: f64) -> f64 = "atanh";
+    fn cbrt(x: f64) -> f64 = "cbrt";
+    fn cos(x: f64) -> f64 = "cos";
+    fn cosh(x: f64) -> f64 = "cosh";
+    fn erf(x: f64) -> f64 = "erf";
+    fn erfc(x: f64) -> f64 = "erfc";
+    fn exp(x: f64) -> f64 = "exp";
+    fn exp10(x: f64) -> f64 = "exp10";
+    fn exp2(x: f64) -> f64 = "exp2";
+    fn expm1(x: f64) -> f64 = "expm1";
+    fn j0(x: f64) -> f64 = "j0";
+    fn j1(x: f64) -> f64 = "j1";
+    fn lgamma_r(x: f64, @ptr mut sign: [i32]) -> f64 = "lgamma_r";
+    fn log(x: f64) -> f64 = "log";
+    fn log10(x: f64) -> f64 = "log10";
+    fn log1p(x: f64) -> f64 = "log1p";
+    fn log2(x: f64) -> f64 = "log2";
+    fn sin(x: f64) -> f64 = "sin";
+    fn sinh(x: f64) -> f64 = "sinh";
+    fn tan(x: f64) -> f64 = "tan";
+    fn tanh(x: f64) -> f64 = "tanh";
+    fn tgamma(x: f64) -> f64 = "tgamma";
+    fn y0(x: f64) -> f64 = "y0";
+    fn y1(x: f64) -> f64 = "y1";
+    fn atan2(x: f64, y: f64) -> f64 = "atan2";
+    fn fmod(x: f64, y: f64) -> f64 = "fmod";
+    fn hypot(x: f64, y: f64) -> f64 = "hypot";
+    fn jn(n: i32, x: f64) -> f64 = "jn";
+    fn yn(n: i32, x: f64) -> f64 = "yn";
+    fn pow(x: f64, y: f64) -> f64 = "pow";
+    fn remainder(x: f64, y: f64) -> f64 = "remainder";
+    fn nextafter(x: f64, y: f64) -> f64 = "nextafter";
+    fn fma(x: f64, y: f64, z: f64) -> f64 = "fma";
+    fn scalbn(x: f64, n: i32) -> f64 = "scalbn";
+}
+
+/// `path` with the zero byte C wants at its end.
+pub fn c_path(path: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 1)
+    b.push_bytes(path)
+    b.push_byte(0)
+    b
+}
+
+/// Everything that is still to come on `fd`. The error of a read that failed is in `error`.
+pub fn read_all(fd: i32, mut error: i32) -> std.bytes.Bytes needs { Sys } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let was: u64 = out.len()
+        let size: u64 = std.num.clamp(was, 65_536, 16_777_216)
+        out.resize(was + size, 0)
+        let n: i64 = try { Sys.read(fd, mut out.slice_mut(was, was + size), size)? } catch { std.os.Errno { code } => if code == 4 { -1 } else { error = code; 0 } }
+        out.truncate(was + (if n > 0 { n.to_u64() } else { 0 }))
+        if n == 0 { return out }
+    }
+}
+
+/// A file as a whole; `.None` when it can't be read.
+pub fn read_small(path: str) -> Option<std.bytes.Bytes> needs { Sys } {
+    let fd: i32 = try { Sys.open(c_path(path).view_of(), 0o2000000)? } catch { std.os.Errno { .. } => return .None }
+    let error: i32 = 0
+    let all: std.bytes.Bytes = read_all(fd, mut error)
+    let _ = try Sys.close(fd)
+    if error != 0 { .None } else { .Some(all) }
+}
+
+/// The path without links and dots, or as it is when there is nothing.
+pub fn real_path(path: [u8]) -> Vec<u8> needs { Sys } {
+    let room: Vec<u8> = Vec.filled(4097, 0u8)
+    if Sys.realpath(c_path(path).view_of(), mut room.slice_mut(0, 4097)) == 0 { return path.to_vec() }
+    let end: u64 = std.bytes.find_byte(room, 0, room.len(), 0)
+    room.truncate(end)
+    room
+}

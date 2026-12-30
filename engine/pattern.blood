@@ -1,0 +1,1487 @@
+/// Reads a regular expression as Oniguruma 6.9.9 does in its Perl_NG syntax, which is what jq asks for. The
+/// words, the order of checks and the messages follow its `regparse.c` (BSD, K. Kosako), oddities included:
+/// `(?R)` doesn't take its own closing bracket, and a name may hold anything after its first letter.
+namespace engine
+
+pub struct BadPattern { pub msg: str }
+
+pub const IGNORE_CASE: u8 = 1
+pub const EXTENDED: u8 = 2
+/// `.` takes a newline as well.
+pub const DOT_ALL: u8 = 4
+/// `^` and `$` mean the text's ends, not those of a line.
+pub const SINGLE_LINE: u8 = 8
+pub const FIND_LONGEST: u8 = 16
+pub const NOT_EMPTY: u8 = 32
+
+pub const FOREVER: i64 = -1
+
+pub enum Node {
+    Empty
+    Fail
+    /// Characters one after the other.
+    Chars { cps: Vec<u32>, fold: bool }
+    Class { set: u32, not: bool }
+    Any
+    List { of: Vec<u32> }
+    Alt { of: Vec<u32> }
+    Repeat { of: u32, low: i64, high: i64, greedy: bool }
+    Group { of: u32, number: u32 }
+    Atomic { of: u32 }
+    /// Options with their own body. It only matters that this isn't what is in it.
+    Plain { of: u32 }
+    Ahead { of: u32, not: bool }
+    Behind { of: u32, not: bool, chars: u64 }
+    Anchor { at: Edge }
+    Same { groups: Vec<u32>, fold: bool }
+    When { groups: Vec<u32>, cond: u32, yes: u32, no: u32 }
+    Call { group: u32, name: Vec<u8>, by_name: bool }
+    Keep
+    /// No part of what is taken may match `of`.
+    Absent { of: u32, then: u32, kind: u8 }
+    Mismatch
+    Callout { id: u32 }
+}
+
+@derive(Copy, Eq)
+pub enum Edge { TextStart, TextEnd, LastLine, LineStart, LineEnd, SearchStart, Word, NotWord, Segment, NotSegment }
+
+@derive(Copy, Eq)
+pub enum What { Nothing, Error, Most, Count, Total, Compare }
+
+/// A callout. What it goes by is a number, or with `true` what another callout has counted.
+pub struct Callout { pub what: What, pub left: (i64, bool), pub how: str, pub right: (i64, bool) }
+
+priv fn plain_callout(what: What) -> Callout { Callout { what, left: (0, false), how: "X", right: (0, false) } }
+
+/// Sorted ranges of characters, and those below 128 as bits.
+pub struct CharSet { pub low: [u64; 2], pub ranges: Vec<(u32, u32)> }
+
+pub fn CharSet.has(s: CharSet, c: u32) -> bool {
+    if c < 128 { return (s.low[(c >> 6).to_u64()] >> (c & 63)) & 1 == 1 }
+    let lo: u64 = 0
+    let hi: u64 = s.ranges.len()
+    while lo < hi { let m: u64 = (lo + hi) / 2; if s.ranges[m].1 < c { lo = m + 1 } else { hi = m } }
+    lo < s.ranges.len() && s.ranges[lo].0 <= c
+}
+
+priv fn set_of(given: Vec<(u32, u32)>) -> CharSet {
+    let all: Vec<(u32, u32)> = given.clone()
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let s: CharSet = CharSet { low: [0, 0], ranges: [] }
+    for (a, b) in all {
+        let n: u64 = s.ranges.len()
+        if n > 0 && a.to_u64() <= s.ranges[n - 1].1.to_u64() + 1 { if b > s.ranges[n - 1].1 { s.ranges[n - 1].1 = b } } else { s.ranges.push((a, b)) }
+    }
+    for (a, b) in s.ranges { let c: u32 = a; while c <= b && c < 128 { s.low[(c >> 6).to_u64()] |= 1u64 << (c & 63); c += 1 } }
+    move s
+}
+
+/// The ranges of Unicode class number `n`, or all others.
+priv fn class_ranges(n: u64, not: bool, mut into: Vec<(u32, u32)>) {
+    let at: u64 = CLASS_AT[n].to_u64()
+    let count: u32 = packed(RANGES, mut at)
+    let from: u32 = 0
+    let c: u32 = 0
+    for _ in 0..count {
+        let a: u32 = c + packed(RANGES, mut at)
+        let b: u32 = a + packed(RANGES, mut at)
+        if not { if a > from { into.push((from, a - 1)) }; from = b + 1 } else { into.push((a, b)) }
+        c = b
+    }
+    if not { into.push((from, 0x7fff_ffff)) }
+}
+
+priv fn packed(d: [u8], mut at: u64) -> u32 {
+    let r: u32 = 0
+    let s: u32 = 0
+    loop {
+        let b: u8 = d[at]
+        at += 1
+        r |= (b & 127).to_u32() << s
+        if b < 128 { return r }
+        s += 7
+    }
+}
+
+priv const C_ALPHA: u64 = 1
+priv const C_DIGIT: u64 = 4
+priv const C_SPACE: u64 = 9
+priv const C_WORD: u64 = 12
+/// ² ³ ¹ ¼ ½ ¾
+priv const SMALL_DIGITS: [u32; 6] = [0xb2, 0xb3, 0xb9, 0xbc, 0xbd, 0xbe]
+
+/// What a character folds to: up to three, the first being 0 when it is only itself.
+pub fn folded(c: u32) -> [u32; 3] {
+    if c < 128 { return if c >= 'A' && c <= 'Z' { [c + 32, 0, 0] } else { [0, 0, 0] } }
+    let lo: u64 = 0
+    let hi: u64 = FOLDS.len()
+    while lo < hi { let m: u64 = (lo + hi) / 2; if FOLDS[m][0] < c { lo = m + 1 } else { hi = m } }
+    if lo < FOLDS.len() && FOLDS[lo][0] == c { [FOLDS[lo][1], FOLDS[lo][2], FOLDS[lo][3]] } else { [0, 0, 0] }
+}
+
+@derive(Copy, Eq)
+priv enum T { End, Char, Byte, Code, Any, Type, Property, Edge, Repeat, Interval, Alt, Open, Close, Class, Quote, Back, Call, Keep, NewLine, NotNewLine, True, Segment, ClassEnd, Range, Posix }
+
+priv fn nowhere() -> (u64, u64) { (0, 0) }
+
+priv struct Tok {
+    t: T = T.End
+    code: u32 = 0
+    /// For `\x41` and the like, 8 or 16.
+    base: u8 = 0
+    escaped: bool = false
+    start: u64 = 0
+    low: i64 = 0, high: i64 = 0, greedy: bool = true, possessive: bool = false
+    not: bool = false
+    class: u64 = 0
+    edge: Edge = Edge.Word
+    groups: Vec<u32> = []
+    by_name: bool = false
+    name: (u64, u64) = nowhere()
+    group: u32 = 0
+}
+
+pub struct Pattern {
+    d: Vec<u8>
+    p: u64
+    opts: u8
+    pub nodes: Vec<Node>
+    pub sets: Vec<CharSet>
+    /// Which of them are a `\w` of its own.
+    words: Vec<u32>
+    /// The names of callouts, empty for none.
+    tags: Vec<Vec<u8>>
+    pub callouts: Vec<Callout>
+    wanted: Vec<Vec<u8>>
+    pub groups: u32
+    /// Which node each group is, and the names with their numbers.
+    pub group_nodes: Vec<u32>
+    pub names: Vec<(Vec<u8>, u32)>
+    /// Codes still to come from `\x{61 62}`. Without a code it is a `-` between two.
+    waiting: Vec<Option<u32>>
+    waiting_base: u8
+    tok: Tok
+    depth: u64
+    pub calls: bool
+}
+
+priv fn bad(msg: str) -> BadPattern { BadPattern { msg: msg.clone() } }
+
+pub fn Pattern.bad_name(p: Pattern, msg: str, from: u64, to: u64) -> BadPattern {
+    let end: u64 = if to - from > 27 { from + 27 } else { to }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = msg.find("%n") ?? 0
+    b.push_str(msg[0..at])
+    b.push_bytes(p.d.view_of()[from..end])
+    if end < to { b.push_str("...") }
+    b.push_str(msg[at + 2..])
+    BadPattern { msg: utf8_of(b.view_of()) }
+}
+
+pub fn char_len_at(d: [u8], at: u64) -> u64 {
+    let c: u8 = d[at]
+    let n: u64 = if c < 0xc0 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else if c < 0xf8 { 4 } else { 1 }
+    std.num.min(n, d.len - at)
+}
+
+/// The character at `at`, which may lie inside one: jq looks there after an empty match.
+@inline
+pub fn char_at(d: [u8], at: u64) -> u32 {
+    let c: u8 = d[at]
+    if c < 0x80 { return c.to_u32() }
+    let n: u64 = char_len_at(d, at)
+    if n == 1 { return c.to_u32() }
+    let r: u32 = c.to_u32() & (if n == 2 { 0x1fu32 } else if n == 3 { 0x0fu32 } else { 0x07u32 })
+    for i in 1..n { r = (r << 6) | (d[at + i] & 0x3f).to_u32() }
+    r
+}
+
+pub fn Pattern.end(p: Pattern) -> bool { p.p >= p.d.len() }
+pub fn Pattern.peek(p: Pattern) -> u32 { if p.p < p.d.len() { char_at(p.d, p.p) } else { 0 } }
+pub fn Pattern.is_next(p: Pattern, c: u8) -> bool { p.p < p.d.len() && p.d[p.p] == c }
+pub fn Pattern.fetch(mut p: Pattern) -> u32 { let c: u32 = char_at(p.d, p.p); p.p += char_len_at(p.d, p.p); c }
+
+pub fn Pattern.add(mut p: Pattern, move n: Node) -> u32 { p.nodes.push(move n); (p.nodes.len() - 1).to_u32() }
+pub fn Pattern.class_node(mut p: Pattern, ranges: Vec<(u32, u32)>, not: bool) -> u32 { p.sets.push(set_of(ranges)); let set: u32 = (p.sets.len() - 1).to_u32(); p.add(.Class { set, not }) }
+pub fn Pattern.type_node(mut p: Pattern, class: u64, not: bool) -> u32 {
+    let r: Vec<(u32, u32)> = []
+    class_ranges(class, false, mut r)
+    // Oniguruma has a second table for what lies below 256, in which these belong to words. Brackets don't use it.
+    if class == C_WORD { for c in SMALL_DIGITS { r.push((c, c)) }; p.words.push(p.sets.len().to_u32()) }
+    p.class_node(r, not)
+}
+
+priv fn is_digit32(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn hex_of(c: u32) -> i64 { if is_digit32(c) { (c - '0').to_i64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_i64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_i64() + 10 } else { -1 } }
+
+/// A decimal number, -1 when it is too large.
+pub fn Pattern.number(mut p: Pattern) -> i64 {
+    let n: i64 = 0
+    while !p.end() && is_digit(p.d[p.p]) {
+        n = n * 10 + (p.d[p.p] - '0').to_i64()
+        p.p += 1
+        if n > INT_MAX { return -1 }
+    }
+    n
+}
+
+pub fn Pattern.digits(mut p: Pattern, base: i64, most: u64) -> u32 fails { BadPattern } {
+    let n: i64 = 0
+    let k: u64 = 0
+    while k < most && !p.end() {
+        let x: i64 = hex_of(p.d[p.p].to_u32())
+        if x < 0 || x >= base { break }
+        n = n * base + x
+        if n > 0xffff_ffff { fail bad("too big wide-char value") }
+        p.p += 1
+        k += 1
+    }
+    n.to_u32()
+}
+
+/// `\n`, `\t` and so on, `\cX`, or the character itself.
+pub fn Pattern.escaped(mut p: Pattern) -> u32 fails { BadPattern } {
+    if p.end() { fail bad("end pattern at escape") }
+    let c: u32 = p.fetch()
+    if c == 'c' {
+        if p.end() { fail bad("end pattern at control") }
+        let x: u32 = p.fetch()
+        if x == '?' { return 127 }
+        if x == '\\' { x = p.escaped()? }
+        return x & 0x9f
+    }
+    if c == 'n' { 10 } else if c == 't' { 9 } else if c == 'r' { 13 } else if c == 'f' { 12 } else if c == 'a' { 7 } else if c == 'b' { 8 } else if c == 'e' { 27 } else { c }
+}
+
+/// `\x{...}` and `\o{...}` behind their bracket. False when there is no number, and then nothing is taken.
+pub fn Pattern.braced(mut p: Pattern, base: i64, most: u64, in_class: bool, after_range: bool, mut code: u32) -> bool fails { BadPattern } {
+    let was: u64 = p.p
+    p.p += 1
+    code = p.digits(base, most)?
+    if !p.end() { let x: i64 = hex_of(p.peek()); if x >= 0 && (x < base || base == 8 && x < 10) { fail bad("too long wide-char value") } }
+    if p.p == was + 1 { p.p = was; return false }
+    if p.end() { fail bad("invalid code point value") }
+    if p.is_next('}') { p.p += 1; return true }
+    let more: Vec<Option<u32>> = []
+    let dash: bool = after_range
+    loop {
+        let spaces: u64 = 0
+        while !p.end() && (p.d[p.p] == ' ' || p.d[p.p] == '\n') { p.p += 1; spaces += 1 }
+        if p.end() { fail bad("invalid code point value") }
+        if p.is_next('}') { p.p += 1; break }
+        if in_class && p.is_next('-') {
+            if dash { fail bad("invalid code point value") }
+            dash = true
+            p.p += 1
+            more.push(.None)
+            continue
+        }
+        let from: u64 = p.p
+        let x: u32 = p.digits(base, most)?
+        if p.p == from || (spaces == 0 && !dash) { fail bad("invalid code point value") }
+        dash = false
+        more.push(.Some(x))
+    }
+    if more.len() > 0 && more[more.len() - 1] is .None { fail bad("invalid code point value") }
+    more.reverse()
+    p.waiting = move more
+    p.waiting_base = base.to_u8()
+    true
+}
+
+@derive(Copy, Eq)
+priv enum Num { No, Exact, Relative }
+
+/// A name or a number up to its closing sign. `levels` allows `name+2`.
+pub fn Pattern.name(mut p: Pattern, open: u32, reference: bool, levels: bool, mut number: i64, mut kind: Num) -> (u64, u64) fails { BadPattern } {
+    let close: u32 = if open == '<' { '>' } else if open == '(' { ')' } else { '\'' }
+    let src: u64 = p.p
+    let from: u64 = p.p
+    let stop: u64 = p.d.len()
+    let sign: i64 = 1
+    let digits: u64 = 0
+    kind = .No
+    number = 0
+    if p.end() { fail bad("group name is empty") }
+    let c: u32 = p.fetch()
+    if c == close { fail bad("group name is empty") }
+    let wrong: str = ""
+    if is_digit32(c) { digits = 1; if reference { kind = .Exact } else { wrong = "invalid group name <%n>" } }
+    else if c == '-' || c == '+' { if reference { kind = .Relative; sign = if c == '-' { -1 } else { 1 }; from = p.p } else { wrong = "invalid group name <%n>" } }
+    else if !is_word(c) { wrong = "invalid char in group name <%n>" }
+    if !wrong.is_empty() && !levels {
+        while !p.end() { stop = p.p; c = p.fetch(); if c == close || c == ')' { break } }
+        if p.end() { stop = p.d.len() }
+        fail p.bad_name(wrong, src, stop)
+    }
+    while !p.end() {
+        stop = p.p
+        c = p.fetch()
+        if c == close || c == ')' || (levels && (c == '+' || c == '-')) { if !(kind is .No) && digits == 0 { wrong = "invalid group name <%n>" }; break }
+        if !(kind is .No) {
+            if is_digit32(c) { digits += 1 } else { wrong = if !levels && !is_word(c) { "invalid char in group name <%n>" } else { "invalid group name <%n>" }; kind = .No }
+        } else if !is_word(c) { wrong = "invalid char in group name <%n>" }
+    }
+    // Without levels a wrong sign in the middle is noticed and then forgotten.
+    if levels && !wrong.is_empty() { fail p.bad_name(wrong, src, stop) }
+    if c != close {
+        let fine: bool = false
+        if levels && (c == '+' || c == '-') {
+            if p.end() { fail p.bad_name("invalid char in group name <%n>", src, stop) }
+            if is_digit(p.d[p.p]) {
+                if p.number() < 0 { fail bad("too big number") }
+                if !p.end() && p.fetch() == close { fine = true }
+            }
+        }
+        if !fine { fail p.bad_name("invalid group name <%n>", src, if levels { p.d.len() } else { stop }) }
+    }
+    if !(kind is .No) {
+        let at: u64 = p.p
+        p.p = from
+        number = p.number()
+        p.p = at
+        if number < 0 { fail bad("too big number") }
+        if number == 0 && kind is .Relative { fail p.bad_name("invalid group name <%n>", src, stop) }
+        number *= sign
+    }
+    (src, stop)
+}
+
+pub fn is_word(c: u32) -> bool {
+    if c < 128 { return word_part(c.to_u8()) }
+    if c < 256 { for x in SMALL_DIGITS { if x == c { return true } } }
+    in_class(C_WORD, c)
+}
+
+pub fn in_class(n: u64, c: u32) -> bool {
+    let at: u64 = CLASS_AT[n].to_u64()
+    let count: u32 = packed(RANGES, mut at)
+    let b: u32 = 0
+    for _ in 0..count {
+        let a: u32 = b + packed(RANGES, mut at)
+        b = a + packed(RANGES, mut at)
+        if c < a { return false }
+        if c <= b { return true }
+    }
+    false
+}
+
+pub fn Pattern.absolute(p: Pattern, n: i64) -> i64 { if n > 0 { p.groups.to_i64() + n } else { p.groups.to_i64() + 1 + n } }
+
+pub fn Pattern.groups_named(p: Pattern, from: u64, to: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (n, g) in p.names { if std.bytes.eq(n, p.d.view_of()[from..to]) { out.push(g) } }
+    out
+}
+
+/// `{low,high}`: 1 for text that is none of that, 0 or 2 for a repeat.
+pub fn Pattern.interval(mut p: Pattern, mut t: Tok) -> u8 fails { BadPattern } {
+    let was: u64 = p.p
+    let low: i64 = p.number()
+    if low < 0 || low > 100_000 { fail bad("too big number for repeat range") }
+    if p.p == was || p.end() { p.p = was; return 1 }
+    let high: i64 = low
+    if p.is_next(',') {
+        p.p += 1
+        let k: u64 = p.p
+        high = p.number()
+        if high < 0 || high > 100_000 { fail bad("too big number for repeat range") }
+        if p.p == k { high = FOREVER }
+    }
+    if !p.is_next('}') { p.p = was; return 1 }
+    p.p += 1
+    if high != FOREVER && low > high { fail bad("upper is smaller than lower in repeat range") }
+    t.t = .Interval
+    t.low = low
+    t.high = high
+    t.possessive = false
+    0
+}
+
+pub fn Pattern.repeat(mut p: Pattern, mut t: Tok) {
+    t.greedy = true
+    t.possessive = false
+    if p.is_next('?') { p.p += 1; t.greedy = false } else if p.is_next('+') { p.p += 1; t.possessive = true }
+}
+
+/// `\p{Name}` from behind its `p`.
+pub fn Pattern.property_start(mut p: Pattern, mut t: Tok, c: u32) -> bool {
+    if !p.is_next('{') { return false }
+    p.p += 1
+    t.t = .Property
+    t.not = c == 'P'
+    if p.is_next('^') { p.p += 1; t.not = !t.not }
+    true
+}
+
+pub fn Pattern.type_of(mut t: Tok, c: u32) -> bool {
+    if c == 'w' || c == 'W' { t.class = C_WORD } else if c == 'd' || c == 'D' { t.class = C_DIGIT } else if c == 's' || c == 'S' { t.class = C_SPACE } else { return false }
+    t.t = .Type
+    t.not = c < 'a'
+    true
+}
+
+pub fn Pattern.next(mut p: Pattern) fails { BadPattern } {
+    let t: Tok = Tok {}
+    if (try p.waiting.pop()).ok() is .Some(w) { if w is .Some(c) { t.t = .Code; t.code = c; t.base = p.waiting_base; p.tok = move t; return } }
+    loop {
+        t.start = p.p
+        if p.end() { t.t = .End; break }
+        t.t = .Char
+        let c: u32 = p.fetch()
+        t.code = c
+        if c == '\\' {
+            if p.end() { fail bad("end pattern at escape") }
+            t.start = p.p
+            c = p.fetch()
+            t.code = c
+            t.escaped = true
+            if Pattern.type_of(mut t, c) { break }
+            if c == 'b' || c == 'B' || c == 'y' || c == 'Y' || c == 'A' || c == 'Z' || c == 'z' || c == 'G' {
+                t.t = .Edge
+                t.edge = if c == 'b' { .Word } else if c == 'B' { .NotWord } else if c == 'y' { .Segment } else if c == 'Y' { .NotSegment } else if c == 'A' { .TextStart } else if c == 'Z' { .LastLine } else if c == 'z' { .TextEnd } else { .SearchStart }
+                break
+            }
+            if c == 'K' { t.t = .Keep; break }
+            if c == 'R' { t.t = .NewLine; break }
+            if c == 'N' { t.t = .NotNewLine; break }
+            if c == 'O' { t.t = .True; break }
+            if c == 'X' { t.t = .Segment; break }
+            if c == 'Q' { t.t = .Quote; break }
+            if c == 'p' || c == 'P' { let _ = p.property_start(mut t, c); break }
+            if c == 'o' || c == 'x' {
+                if p.end() { break }
+                if p.is_next('{') {
+                    let code: u32 = 0
+                    if p.braced(if c == 'o' { 8 } else { 16 }, if c == 'o' { 11 } else { 8 }, false, false, mut code)? { t.t = .Code; t.code = code; t.base = 16 }
+                } else if c == 'x' { t.code = p.digits(16, 2)?; t.t = .Byte; t.base = 16 }
+                break
+            }
+            if c >= '1' && c <= '9' {
+                p.p = t.start
+                let n: i64 = p.number()
+                if n >= 0 && n <= 1000 && (n <= p.groups.to_i64() || n <= 9) { t.t = .Back; t.groups = [n.to_u32()]; break }
+                p.p = t.start
+                if c >= '8' { p.p += 1; break }
+            }
+            if c >= '0' && c <= '7' {
+                t.code = p.digits(8, if c == '0' { 2 } else { 3 })?
+                if t.code >= 256 { fail bad("too big number") }
+                t.t = .Byte
+                t.base = 8
+                break
+            }
+            if (c == 'k' || c == 'g') && !p.end() {
+                if !p.is_next('<') && !p.is_next('\'') { break }
+                let open: u32 = p.fetch()
+                let n: i64 = 0
+                let kind: Num = .No
+                let at: (u64, u64) = p.name(open, true, c == 'k', mut n, mut kind)?
+                if c == 'k' {
+                    t.t = .Back
+                    if kind is .No {
+                        t.groups = p.groups_named(at.0, at.1)
+                        t.by_name = true
+                        if t.groups.is_empty() { fail p.bad_name("undefined name <%n> reference", at.0, at.1) }
+                    } else {
+                        if kind is .Relative { n = p.absolute(n) }
+                        if n <= 0 { fail bad("invalid backref number/name") }
+                        t.groups = [n.to_u32()]
+                    }
+                } else {
+                    t.t = .Call
+                    t.name = at
+                    t.by_name = kind is .No
+                    if kind is .Relative { n = p.absolute(n); if n < 0 { fail p.bad_name("undefined group <%n> reference", at.0, at.1) } }
+                    t.group = n.to_u32()
+                }
+                break
+            }
+            p.p = t.start
+            let x: u32 = p.escaped()?
+            if x != c { t.t = .Code; t.code = x }
+            break
+        }
+        if c == '.' { t.t = .Any; break }
+        if c == '*' { t.t = .Repeat; t.low = 0; t.high = FOREVER; p.repeat(mut t); break }
+        if c == '+' { t.t = .Repeat; t.low = 1; t.high = FOREVER; p.repeat(mut t); break }
+        if c == '?' { t.t = .Repeat; t.low = 0; t.high = 1; p.repeat(mut t); break }
+        if c == '{' { if p.interval(mut t)? == 0 { p.repeat(mut t) }; break }
+        if c == '|' { t.t = .Alt; break }
+        if c == ')' { t.t = .Close; break }
+        if c == '^' { t.t = .Edge; t.edge = if p.opts & SINGLE_LINE != 0 { .TextStart } else { .LineStart }; break }
+        if c == '$' { t.t = .Edge; t.edge = if p.opts & SINGLE_LINE != 0 { .LastLine } else { .LineEnd }; break }
+        if c == '[' { t.t = .Class; break }
+        if p.opts & EXTENDED != 0 {
+            if c == '#' { while !p.end() { if p.fetch() == '\n' { break } }; continue }
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 { continue }
+        }
+        if c != '(' { break }
+        t.t = .Open
+        if !p.is_next('?') { break }
+        let was: u64 = p.p
+        p.p += 1
+        if p.end() { p.p = was; break }
+        let k: u32 = p.peek()
+        if k == '#' {
+            p.p += 1
+            loop {
+                if p.end() { fail bad("end pattern in group") }
+                let x: u32 = p.fetch()
+                if x == '\\' { if !p.end() { let _ = p.fetch() } } else if x == ')' { break }
+            }
+            continue
+        }
+        let n: i64 = 0
+        let kind: Num = .No
+        if k == '&' {
+            p.p += 1
+            t.name = p.name('(', false, false, mut n, mut kind)?
+            t.t = .Call
+            t.by_name = true
+            break
+        }
+        if k == 'R' {
+            t.name = (p.p, p.p + 1)
+            p.p += 1
+            if !p.is_next(')') { fail bad("undefined group option") }
+            t.t = .Call
+            break
+        }
+        let signed: bool = (k == '-' || k == '+') && p.p + 1 < p.d.len() && is_digit(p.d[p.p + 1])
+        if is_digit32(k) || signed {
+            let at: (u64, u64) = p.name('(', true, false, mut n, mut kind)?
+            if kind is .No { fail p.bad_name("invalid group name <%n>", 0, 0) }
+            if kind is .Relative { n = p.absolute(n); if n < 0 { fail p.bad_name("undefined group <%n> reference", at.0, at.1) } }
+            t.t = .Call
+            t.name = at
+            t.group = n.to_u32()
+            break
+        }
+        p.p = was
+        break
+    }
+    p.tok = move t
+}
+
+// Classes in brackets.
+
+pub fn Pattern.next_in_class(mut p: Pattern, after_range: bool) fails { BadPattern } {
+    let t: Tok = Tok { start: p.p }
+    if (try p.waiting.pop()).ok() is .Some(w) {
+        if w is .Some(c) { t.t = .Code; t.code = c } else { t.t = .Range; t.code = '-' }
+        t.base = p.waiting_base
+        p.tok = move t
+        return
+    }
+    if p.end() { p.tok = move t; return }
+    let c: u32 = p.fetch()
+    t.t = .Char
+    t.code = c
+    if c == ']' { t.t = .ClassEnd }
+    else if c == '-' { t.t = .Range }
+    else if c == '[' {
+        // `[:name:]`, if it closes before anything else does.
+        if p.is_next(':') && p.posix_closes(p.p + 1) { p.p += 1; t.t = .Posix }
+    } else if c == '\\' {
+        if p.end() { fail bad("end pattern at escape") }
+        let from: u64 = p.p
+        c = p.fetch()
+        t.escaped = true
+        t.code = c
+        if Pattern.type_of(mut t, c) {}
+        else if c == 'p' || c == 'P' { let _ = p.property_start(mut t, c) }
+        else if c == 'o' || c == 'x' {
+            if p.end() {}
+            else if p.is_next('{') {
+                let code: u32 = 0
+                if p.braced(if c == 'o' { 8 } else { 16 }, if c == 'o' { 11 } else { 8 }, true, after_range, mut code)? { t.t = .Code; t.code = code; t.base = 16 }
+            } else if c == 'x' { t.code = p.digits(16, 2)?; t.t = .Byte; t.base = 16 }
+        } else if c == 'u' || c == 'U' {}
+        else if c >= '0' && c <= '7' {
+            p.p = from
+            t.code = p.digits(8, 3)?
+            if t.code >= 256 { fail bad("too big number") }
+            t.t = .Byte
+            t.base = 8
+        } else {
+            p.p = from
+            let x: u32 = p.escaped()?
+            if x != c { t.t = .Code; t.code = x }
+        }
+    }
+    p.tok = move t
+}
+
+/// Whether `:]` comes within twenty characters, before a lone `]`.
+pub fn Pattern.posix_closes(p: Pattern, from: u64) -> bool {
+    let i: u64 = from
+    let esc: bool = false
+    while i < p.d.len() {
+        let c: u8 = p.d[i]
+        if esc { esc = false } else {
+            if c == ':' && i + 1 < p.d.len() && p.d[i + 1] == ']' { return true }
+            if c == ']' { return false }
+            if c == '\\' { esc = true }
+        }
+        i += char_len_at(p.d, i)
+    }
+    false
+}
+
+priv const POSIX: [(str, u64); 14] = [("alnum", 13), ("alpha", 1), ("blank", 2), ("cntrl", 3), ("digit", 4), ("graph", 5), ("lower", 6), ("print", 7), ("punct", 8), ("space", 9), ("upper", 10), ("xdigit", 11), ("ascii", 14), ("word", 12)]
+
+pub fn Pattern.property(mut p: Pattern) -> u64 fails { BadPattern } {
+    let from: u64 = p.p
+    while !p.end() {
+        let at: u64 = p.p
+        let c: u32 = p.fetch()
+        if c == '}' {
+            let name: std.bytes.Bytes = std.bytes.Bytes.new()
+            for b in p.d.view_of()[from..at] { if b != ' ' && b != '-' && b != '_' { name.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) } }
+            if name.len() < 64 { for (n, k) in CLASS_NAMES { if std.bytes.eq(n, name.view_of()) { return k.to_u64() } } }
+            fail p.bad_name("invalid character property name {%n}", from, at)
+        }
+        if c == '(' || c == ')' || c == '{' || c == '|' { break }
+    }
+    fail bad("end pattern with unmatched parenthesis")
+}
+
+@derive(Copy, Eq)
+priv enum S { Start, Value, Range, Complete }
+
+pub fn Pattern.class(mut p: Pattern) -> u32 fails { BadPattern } {
+    p.next_in_class(false)?
+    let not: bool = p.tok.t is .Char && p.tok.code == '^' && !p.tok.escaped
+    if not { p.next_in_class(false)? }
+    if p.tok.t is .ClassEnd {
+        // A `]` at the front stands for itself when another one comes.
+        let i: u64 = p.p
+        let found: bool = false
+        while i < p.d.len() { if p.d[i] == '\\' { i += 1 } else if p.d[i] == ']' { found = true; break }; i += 1 }
+        if !found { fail bad("empty char-class") }
+        p.tok.t = .Char
+    }
+    let out: Vec<(u32, u32)> = []
+    let s: S = .Start
+    let from: u32 = 0
+    // Whether what came last is a class, which can't begin a range.
+    let named: bool = false
+    loop {
+        let t: T = p.tok.t
+        if t is .ClassEnd { break }
+        if t is .End { fail bad("premature end of char-class") }
+        let code: u32 = p.tok.code
+        let value: bool = true
+        let fetched: bool = false
+        if t is .Byte {
+            let bytes: Vec<u8> = [code.to_u8()]
+            let base: u8 = p.tok.base
+            let size: u64 = std.num.max(utf8_size(code.to_u8()), 1)
+            loop {
+                if bytes.len() >= 6 { break }
+                let was: u64 = p.p
+                p.next_in_class(false)?
+                if !(p.tok.t is .Byte) || p.tok.base != base { fetched = true; break }
+                if bytes.len() >= size { p.p = was; break }
+                bytes.push(p.tok.code.to_u8())
+            }
+            if bytes.len() < size { fail bad("too short multibyte code string") }
+            if size > 1 { code = char_at(bytes, 0) }
+        } else if t is .Posix {
+            value = false
+            let inv: bool = p.is_next('^')
+            if inv { p.p += 1 }
+            let ok: bool = false
+            for (n, k) in POSIX {
+                if std.bytes.starts_with(p.d.view_of()[p.p..], n) {
+                    if std.bytes.starts_with(p.d.view_of()[p.p + n.len()..], b":]") { class_ranges(k, inv, mut out); p.p += n.len() + 2; ok = true }
+                    break
+                }
+            }
+            if !ok { fail bad("invalid POSIX bracket type") }
+        } else if t is .Type { value = false; class_ranges(p.tok.class, p.tok.not, mut out) }
+        else if t is .Property { value = false; let inv: bool = p.tok.not; let k: u64 = p.property()?; class_ranges(k, inv, mut out) }
+        else if t is .Range {
+            code = '-'
+            if s is .Value {
+                p.next_in_class(true)?
+                fetched = true
+                if !(p.tok.t is .ClassEnd) {
+                    if named { fail bad("unmatched range specifier in char-class") }
+                    s = .Range
+                    continue
+                }
+            } else if !(s is .Range) { p.next_in_class(false)?; fetched = true }
+        }
+        if value {
+            if s is .Range {
+                if from > code { fail bad("empty range in char class") }
+                out.push((from, code))
+                s = .Complete
+            } else { out.push((code, code)); s = .Value }
+            from = code
+            named = false
+        } else {
+            if s is .Range { fail bad("char-class value at end of range") }
+            s = .Value
+            named = true
+        }
+        if !fetched { p.next_in_class(s is .Range)? }
+    }
+    if p.opts & IGNORE_CASE == 0 { return p.class_node(out, not) }
+    p.folded_class(out, not)
+}
+
+/// `c` and the single characters that are the same but for case.
+pub fn single_folds(c: u32) -> CharSet {
+    let all: Vec<(u32, u32)> = [(c, c)]
+    let f: [u32; 3] = folded(c)
+    let x: [u32; 3] = if f[0] == 0 { [c, 0, 0] } else { f }
+    for g in FOLDS { if g[1] == x[0] && g[2] == x[1] && g[3] == x[2] { all.push((g[0], g[0])) } }
+    if x[1] == 0 { all.push((x[0], x[0])) }
+    set_of(all)
+}
+
+/// A class that takes no notice of case. What folds to several characters becomes a choice beside it.
+pub fn Pattern.folded_class(mut p: Pattern, given: Vec<(u32, u32)>, not: bool) -> u32 {
+    let all: Vec<(u32, u32)> = given.clone()
+    let set: CharSet = set_of(given)
+    let also: Vec<u32> = []
+    for f in FOLDS {
+        // Characters that fold to the same several ones stand for each other as well.
+        if f[2] != 0 { for g in FOLDS { if g[1] == f[1] && g[2] == f[2] && g[3] == f[3] && set.has(g[0]) { all.push((f[0], f[0])) } } }
+        if f[2] != 0 { if set.has(f[0]) && !not { let cps: Vec<u32> = [f[1], f[2]]; if f[3] != 0 { cps.push(f[3]) }; also.push(p.add(.Chars { cps, fold: true })) }; continue }
+        // Everything with the same fold belongs together. A class of all others grows the same way.
+        for g in FOLDS { if g[1] == f[1] && g[2] == 0 && set.has(g[0]) != set.has(f[0]) && set.has(g[0]) { all.push((f[0], f[0])) } }
+        if set.has(f[1]) { all.push((f[0], f[0])) }
+        if set.has(f[0]) { all.push((f[1], f[1])) }
+    }
+    let k: u32 = p.class_node(all, not)
+    if also.is_empty() { return k }
+    let of: Vec<u32> = [k]
+    for a in also { if !of.contains(a) { of.push(a) } }
+    p.add(.Alt { of })
+}
+
+priv fn utf8_size(c: u8) -> u64 { if c < 0xc0 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else if c < 0xf8 { 4 } else if c < 0xfc { 5 } else if c < 0xfe { 6 } else { 1 } }
+
+// Expressions.
+
+pub fn Pattern.deeper(mut p: Pattern) fails { BadPattern } { p.depth += 1; if p.depth > 4096 { fail bad("parse depth limit over") } }
+
+pub fn Pattern.at_end(p: Pattern, close: bool) -> bool { p.tok.t is .End || p.tok.t is .Alt || (close && p.tok.t is .Close) }
+
+pub fn Pattern.alternatives(mut p: Pattern, close: bool) -> u32 fails { BadPattern } {
+    p.deeper()?
+    let opts: u8 = p.opts
+    let of: Vec<u32> = [p.branch(close)?]
+    while p.tok.t is .Alt { p.next()?; of.push(p.branch(close)?) }
+    if close && !(p.tok.t is .Close) { fail bad("end pattern with unmatched parenthesis") }
+    p.opts = opts
+    p.depth -= 1
+    if of.len() == 1 { return of[0] }
+    p.add(.Alt { of })
+}
+
+pub fn Pattern.branch(mut p: Pattern, close: bool) -> u32 fails { BadPattern } {
+    p.deeper()?
+    let of: Vec<u32> = []
+    p.term(close, mut of)?
+    while !p.at_end(close) { p.term(close, mut of)? }
+    p.depth -= 1
+    if of.len() == 1 { return of[0] }
+    if of.is_empty() { return p.add(.Empty) }
+    p.add(.List { of })
+}
+
+pub fn Pattern.unrepeatable(p: Pattern, n: u32) -> bool {
+    match p.nodes[n.to_u64()] {
+        .Anchor { .. } | .Ahead { .. } | .Behind { .. } | .Keep | .Mismatch | .Callout { .. } | .Fail => true,
+        .Alt { of } => { for k in of { if p.unrepeatable(k) { return true } }; false },
+        _ => false,
+    }
+}
+
+pub fn Pattern.term(mut p: Pattern, close: bool, mut out: Vec<u32>) fails { BadPattern } {
+    if p.at_end(close) { return }
+    let fold: bool = p.opts & IGNORE_CASE != 0
+    let node: u32 = 0
+    let ready: bool = false
+    let grouped: bool = p.tok.t is .Open
+    match p.tok.t {
+        .Open => {
+            let kind: u8 = 0
+            node = p.group(mut kind)?
+            // Options without a body go on for the rest of this group.
+            if kind == 2 { p.next()?; return }
+        },
+        .Close => fail bad("unmatched close parenthesis"),
+        .Char => {
+            let cps: Vec<u32> = [p.tok.code]
+            loop { p.next()?; if !(p.tok.t is .Char) { break }; cps.push(p.tok.code) }
+            ready = true
+            node = p.add(.Chars { cps, fold })
+        },
+        .Byte => {
+            let b: Vec<u8> = [p.tok.code.to_u8()]
+            let size: u64 = utf8_size(b[0])
+            loop {
+                p.next()?
+                if b.len() == size { break }
+                if !(p.tok.t is .Byte) { fail bad("too short multibyte code string") }
+                b.push(p.tok.code.to_u8())
+            }
+            ready = true
+            if b[0] >= 0x80 && b[0] < 0xc0 { fail bad("invalid code point value") }
+            for x in b.view_of()[1..] { if x & 0xc0 != 0x80 { fail bad("invalid code point value") } }
+            node = p.add(.Chars { cps: [if b[0] >= 0xf8 { 0x7fff_ffffu32 } else { char_at(b, 0) }], fold })
+        },
+        .Code => { if p.tok.code > 0x7fff_ffff { fail bad("invalid code point value") }; node = p.add(.Chars { cps: [p.tok.code], fold }) },
+        .Quote => {
+            let from: u64 = p.p
+            let n: u64 = p.d.len()
+            let end: u64 = std.bytes.find(p.d, from, n, b"\\E")
+            let cps: Vec<u32> = []
+            while p.p < end { cps.push(p.fetch()) }
+            p.p = std.num.min(end + 2, n)
+            node = p.add(.Chars { cps, fold })
+        },
+        .Type => { node = p.type_node(p.tok.class, p.tok.not) },
+        .Property => { let not: bool = p.tok.not; let k: u64 = p.property()?; node = p.type_node(k, not) },
+        .Class => { node = p.class()? },
+        .Any => { node = if p.opts & DOT_ALL != 0 { p.add(.Any) } else { p.class_node([(10, 10)], true) } },
+        .True => { node = p.add(.Any) },
+        .NotNewLine => { node = p.class_node([(10, 10)], true) },
+        .NewLine => {
+            let a: u32 = p.add(.Chars { cps: [13, 10], fold: false })
+            let b: u32 = p.class_node([(10, 13), (0x85, 0x85), (0x2028, 0x2029)], false)
+            let c: u32 = p.add(.Alt { of: [a, b] })
+            node = p.add(.Atomic { of: c })
+        },
+        .Segment => {
+            let any: u32 = p.add(.Any)
+            let edge: u32 = p.add(.Anchor { at: .NotSegment })
+            let more: u32 = p.add(.List { of: [edge, any] })
+            let rest: u32 = p.add(.Repeat { of: more, low: 0, high: FOREVER, greedy: true })
+            let all: u32 = p.add(.List { of: [any, rest] })
+            node = p.add(.Atomic { of: all })
+        },
+        .Back => { node = p.add(.Same { groups: p.tok.groups.clone(), fold }) },
+        .Call => { p.calls = true; node = p.add(.Call { group: p.tok.group, name: p.d.view_of()[p.tok.name.0..p.tok.name.1].to_vec(), by_name: p.tok.by_name }) },
+        .Edge => { node = p.add(.Anchor { at: p.tok.edge }) },
+        .Keep => { node = p.add(.Keep) },
+        .Repeat | .Interval => fail bad("target of repeat operator is not specified"),
+        _ => fail bad("internal parser error (bug)"),
+    }
+    if !ready { p.next()? }
+    let depth: u64 = p.depth
+    while p.tok.t is .Repeat || p.tok.t is .Interval {
+        if p.unrepeatable(node) { fail bad("target of repeat operator is invalid") }
+        depth += 1
+        if depth > 4096 { fail bad("parse depth limit over") }
+        if !(p.tok.low == 1 && p.tok.high == 1) {
+            // Of several characters only the last one is repeated.
+            let all: Vec<u32> = match p.nodes[node.to_u64()] { .Chars { cps, .. } => if grouped { [] } else { cps.clone() }, _ => [] }
+            if all.len() > 1 {
+                let last: u32 = all[all.len() - 1]
+                all.truncate(all.len() - 1)
+                out.push(p.add(.Chars { cps: move all, fold }))
+                node = p.add(.Chars { cps: [last], fold })
+            }
+            node = p.add(.Repeat { of: node, low: p.tok.low, high: p.tok.high, greedy: p.tok.greedy })
+            if p.tok.possessive { node = p.add(.Atomic { of: node }) }
+        }
+        p.next()?
+    }
+    out.push(node)
+}
+
+/// A group from behind its bracket up to the closing one, which is the word that is left. `kind` is 2 for options alone.
+pub fn Pattern.group(mut p: Pattern, mut kind: u8) -> u32 fails { BadPattern } {
+    if p.end() { fail bad("end pattern with unmatched parenthesis") }
+    if p.is_next('*') { p.p += 1; return p.callout()? }
+    if !p.is_next('?') {
+        p.groups += 1
+        let n: u32 = p.groups
+        return p.capture(n)?
+    }
+    p.p += 1
+    if p.end() { fail bad("end pattern in group") }
+    let c: u32 = p.fetch()
+    if c == ':' { p.next()?; return p.alternatives(true)? }
+    if c == '=' || c == '!' { p.next()?; let of: u32 = p.alternatives(true)?; return p.add(.Ahead { of, not: c == '!' }) }
+    if c == '>' { p.next()?; let of: u32 = p.alternatives(true)?; return p.add(.Atomic { of }) }
+    if c == '<' && p.end() { fail bad("end pattern with unmatched parenthesis") }
+    if c == '<' && (p.is_next('=') || p.is_next('!')) {
+        let not: bool = p.fetch() == '!'
+        p.next()?
+        let of: u32 = p.alternatives(true)?
+        return p.add(.Behind { of, not, chars: 0 })
+    }
+    if c == '<' || c == '\'' {
+        let n: i64 = 0
+        let k: Num = .No
+        let at: (u64, u64) = p.name(c, false, false, mut n, mut k)?
+        p.groups += 1
+        let g: u32 = p.groups
+        p.names.push((p.d.view_of()[at.0..at.1].to_vec(), g))
+        return p.capture(g)?
+    }
+    if c == '~' {
+        if p.end() { fail bad("end pattern in group") }
+        let bar: bool = p.is_next('|')
+        if bar {
+            p.p += 1
+            if p.end() { fail bad("end pattern in group") }
+            if p.is_next(')') { p.p += 1; return p.add(.Absent { of: 0, then: 0, kind: 3 }) }
+        }
+        p.next()?
+        let of: u32 = p.alternatives(true)?
+        if !bar { return p.add(.Absent { of, then: 0, kind: 0 }) }
+        let parts: Vec<u32> = match p.nodes[of.to_u64()] { .Alt { of: ks } => ks.clone(), _ => [] }
+        if parts.len() < 2 { return p.add(.Absent { of, then: 0, kind: 2 }) }
+        let rest: Vec<u32> = parts.view_of()[1..].to_vec()
+        let then: u32 = if rest.len() == 1 { rest[0] } else { p.add(.Alt { of: rest }) }
+        return p.add(.Absent { of: parts[0], then, kind: 1 })
+    }
+    if c == '{' { return p.contents()? }
+    if c == '(' { return p.condition()? }
+    if !(c == '-' || c == 'i' || c == 'm' || c == 's' || c == 'x' || c == 'a') { fail bad("undefined group option") }
+    let opts: u8 = p.opts
+    let off: bool = false
+    loop {
+        let bit: u8 = 0
+        let on: bool = !off
+        if c == '-' { off = true } else if c == 'x' { bit = EXTENDED } else if c == 'i' { bit = IGNORE_CASE } else if c == 's' { bit = DOT_ALL } else if c == 'm' { bit = SINGLE_LINE; on = off } else if c != ':' && c != ')' { fail bad("undefined group option") }
+        if on { opts |= bit } else { opts &= ~bit }
+        if c == ')' { p.opts = opts; kind = 2; return 0 }
+        if c == ':' {
+            let was: u8 = p.opts
+            p.opts = opts
+            p.next()?
+            let of: u32 = p.alternatives(true)?
+            p.opts = was
+            return p.add(.Plain { of })
+        }
+        if p.end() { fail bad("end pattern in group") }
+        c = p.fetch()
+    }
+}
+
+pub fn Pattern.capture(mut p: Pattern, n: u32) -> u32 fails { BadPattern } {
+    p.next()?
+    let of: u32 = p.alternatives(true)?
+    let g: u32 = p.add(.Group { of, number: n })
+    while p.group_nodes.len() <= n.to_u64() { p.group_nodes.push(0) }
+    p.group_nodes[n.to_u64()] = g
+    g
+}
+
+/// `(?(condition)then|else)` from behind its second bracket.
+pub fn Pattern.condition(mut p: Pattern) -> u32 fails { BadPattern } {
+    if p.end() { fail bad("end pattern in group") }
+    let was: u64 = p.p
+    let c: u32 = p.fetch()
+    if p.end() { fail bad("end pattern in group") }
+    let groups: Vec<u32> = []
+    let cond: u32 = 0
+    let checks: bool = false
+    if is_digit32(c) || c == '-' || c == '+' || c == '<' || c == '\'' {
+        let closed: bool = c == '<' || c == '\''
+        if !closed { p.p = was }
+        let n: i64 = 0
+        let k: Num = .No
+        let at: Option<(u64, u64)> = if closed { .Some(p.name(c, true, true, mut n, mut k)?) } else { match try p.name('(', true, true, mut n, mut k) { .Ok(x) => .Some(x), .Err(_) => .None } }
+        if at is .Some(x) {
+            checks = true
+            if k is .No {
+                groups = p.groups_named(x.0, x.1)
+                if groups.is_empty() { fail p.bad_name("undefined name <%n> reference", x.0, x.1) }
+            } else {
+                if k is .Relative { n = p.absolute(n) }
+                if n <= 0 { fail bad("invalid backref number/name") }
+                groups = [n.to_u32()]
+            }
+            if closed { if p.end() || p.fetch() != ')' { fail bad("end pattern in group") } }
+        }
+    }
+    if !checks {
+        p.p = was
+        p.next()?
+        cond = p.alternatives(true)?
+    }
+    if p.end() { fail bad("end pattern in group") }
+    let none: u32 = p.add(.Empty)
+    if p.is_next(')') {
+        if !checks { fail bad("invalid if-else syntax") }
+        p.p += 1
+        let no: u32 = p.add(.Fail)
+        return p.add(.When { groups, cond, yes: none, no })
+    }
+    let empty: bool = p.is_next('|')
+    if empty { p.p += 1 }
+    p.next()?
+    let of: u32 = p.alternatives(true)?
+    if empty { return p.add(.When { groups, cond, yes: none, no: of }) }
+    let parts: Vec<u32> = match p.nodes[of.to_u64()] { .Alt { of: ks } => ks.clone(), _ => [of] }
+    let no: u32 = if parts.len() == 1 { none } else if parts.len() == 2 { parts[1] } else { p.add(.Alt { of: parts.view_of()[1..].to_vec() }) }
+    p.add(.When { groups, cond, yes: parts[0], no })
+}
+
+/// `(?{...})`, which jq gives no meaning.
+pub fn Pattern.contents(mut p: Pattern) -> u32 fails { BadPattern } {
+    let n: u64 = 1
+    while p.is_next('{') { p.p += 1; n += 1 }
+    let run: u64 = 0
+    let from: u64 = p.p
+    while run < n { if p.end() { fail bad("invalid callout pattern") }; if p.fetch() == '}' { run += 1 } else { run = 0 } }
+    if p.end() { fail bad("end pattern in group") }
+    let tag: Vec<u8> = p.callout_tag()?
+    if p.is_next('X') || p.is_next('<') || p.is_next('>') { p.p += 1 }
+    if p.end() { fail bad("end pattern in group") }
+    if p.fetch() != ')' { fail bad("invalid callout pattern") }
+    p.new_callout(tag, plain_callout(.Nothing))?
+}
+
+/// The name in square brackets that a callout can have, or nothing.
+pub fn Pattern.callout_tag(mut p: Pattern) -> Vec<u8> fails { BadPattern } {
+    if !p.is_next('[') { return [] }
+    p.p += 1
+    if p.end() { fail bad("end pattern in group") }
+    let from: u64 = p.p
+    while !p.end() && !p.is_next(']') { p.p += 1 }
+    // Without a closing bracket the last character doesn't count.
+    let to: u64 = if p.end() { back_one(p.d.view_of(), p.p) } else { p.p }
+    let name: Vec<u8> = p.d.view_of()[from..to].to_vec()
+    if !is_tag(name) { fail bad("invalid callout tag name") }
+    if p.end() { fail bad("end pattern in group") }
+    p.p += 1
+    if p.end() { fail bad("end pattern in group") }
+    move name
+}
+
+pub fn Pattern.new_callout(mut p: Pattern, tag: Vec<u8>, c: Callout) -> u32 fails { BadPattern } {
+    if !tag.is_empty() { for t in p.tags { if std.bytes.eq(t, tag) { fail bad("multiplex defined name <${utf8_of(tag)}>") } } }
+    p.tags.push(tag.clone())
+    p.callouts.push(c.clone())
+    p.add(.Callout { id: (p.callouts.len() - 1).to_u32() })
+}
+
+/// The arguments of a callout, up to the closing brace.
+pub fn Pattern.callout_args(mut p: Pattern) -> Vec<Vec<u8>> fails { BadPattern } {
+    let all: Vec<Vec<u8>> = []
+    while all.len() < 4 {
+        let one: Vec<u8> = []
+        let c: u8 = 0
+        loop {
+            if p.end() { fail bad("invalid callout pattern") }
+            c = p.fetch().to_u8()
+            if c == '}' || c == ',' { break }
+            if c == '\\' {
+                if p.end() { fail bad("invalid callout pattern") }
+                let e: u8 = p.fetch().to_u8()
+                if e != '\\' && e != '}' && e != ',' { one.push(c) }
+                c = e
+            }
+            one.push(c)
+        }
+        if !one.is_empty() { all.push(move one) }
+        if c == '}' { return all }
+    }
+    fail bad("invalid callout pattern")
+}
+
+/// A number, or the name of another callout, which is looked up when all are known.
+pub fn Pattern.callout_number(mut p: Pattern, d: [u8]) -> (i64, bool) fails { BadPattern } {
+    let n: Option<i64> = try std.num.parse_i64(utf8_of(d))
+    if n is .Some(x) { return (x, false) }
+    if !is_tag(d) { fail bad("invalid callout tag name") }
+    p.wanted.push(d.to_vec())
+    (p.wanted.len().to_i64() - 1, true)
+}
+
+priv fn is_tag(d: [u8]) -> bool { if d.len == 0 || is_digit(d[0]) { return false }; for c in d { if !word_part(c) { return false } }; true }
+
+/// `(*NAME)`
+pub fn Pattern.callout(mut p: Pattern) -> u32 fails { BadPattern } {
+    if p.end() { fail bad("invalid callout pattern") }
+    let from: u64 = p.p
+    while !p.end() && !p.is_next(')') && !p.is_next('[') && !p.is_next('{') { p.p += 1 }
+    if p.end() { fail bad("end pattern in group") }
+    let name: Vec<u8> = p.d.view_of()[from..p.p].to_vec()
+    if !is_tag(name) { fail bad("invalid callout name") }
+    let tag: Vec<u8> = p.callout_tag()?
+    let args: Vec<Vec<u8>> = []
+    let single: bool = true
+    if p.is_next('{') {
+        p.p += 1
+        if p.end() { fail bad("end pattern in group") }
+        args = p.callout_args()?
+        single = p.is_next(')')
+    }
+    let word: str = utf8_of(name)
+    // How many arguments it takes, and how many of those it needs.
+    let (what, most, least): (What, u64, u64) = match word {
+        "FAIL" | "MISMATCH" => (.Nothing, 0, 0), "ERROR" => (.Error, 1, 0), "MAX" => (.Most, 2, 1), "COUNT" => (.Count, 1, 0), "TOTAL_COUNT" => (.Total, 1, 0), "CMP" => (.Compare, 3, 3),
+        _ => fail bad("undefined callout name"),
+    }
+    if !single { fail bad("undefined callout name") }
+    if args.len() > most { fail bad("invalid callout arg") }
+    let c: Callout = plain_callout(what)
+    if what is .Error { c.left = (-3, false); if args.len() > 0 { let n: Option<i64> = try std.num.parse_i64(utf8_of(args[0])); let .Some(x) = n else { fail bad("invalid callout arg") }; c.left = (x, false) } }
+    if (what is .Most || what is .Compare) && args.len() > 0 { let d: Vec<u8> = args[0].clone(); c.left = p.callout_number(d)? }
+    let sign: u64 = if what is .Most || what is .Compare { 1 } else { 0 }
+    if !(what is .Error) && args.len() > sign {
+        let one: Vec<u8> = args[sign].clone()
+        if !(what is .Compare) && char_len_at(one, 0) != one.len() { fail bad("invalid callout arg") }
+        c.how = utf8_of(one)
+    }
+    if what is .Compare && args.len() > 2 { let d: Vec<u8> = args[2].clone(); c.right = p.callout_number(d)? }
+    if args.len() < least { fail bad("invalid callout arg") }
+    if p.fetch() != ')' { fail bad("invalid callout pattern") }
+    let n: u32 = p.new_callout(tag, c)?
+    if word == "FAIL" { return p.add(.Fail) }
+    if word == "MISMATCH" { return p.add(.Mismatch) }
+    n
+}
+
+/// Puts numbers in the place of the names that callouts call each other by.
+pub fn Pattern.find_tags(mut p: Pattern) fails { BadPattern } {
+    for i in 0..p.callouts.len() {
+        for right in [false, true] {
+            let a: (i64, bool) = if right { p.callouts[i].right } else { p.callouts[i].left }
+            if !a.1 { continue }
+            let found: i64 = -1
+            for k in 0..p.tags.len() { if std.bytes.eq(p.tags[k], p.wanted[a.0.to_u64()]) { found = k.to_i64() } }
+            if found < 0 { fail bad("invalid callout tag name") }
+            if right { p.callouts[i].right = (found, true) } else { p.callouts[i].left = (found, true) }
+        }
+    }
+}
+
+// What can only be checked with the whole pattern at hand.
+
+/// Reads `d`. The root is the node that is answered.
+pub fn read_pattern(d: [u8], opts: u8, mut p: Pattern) -> u32 fails { BadPattern } {
+    p.d = d.to_vec()
+    p.opts = opts | SINGLE_LINE
+    p.nodes.push(.Empty)
+    p.group_nodes.push(0)
+    p.next()?
+    let root: u32 = p.alternatives(false)?
+    if p.tok.t is .Close { fail bad("unmatched close parenthesis") }
+    // The whole pattern is group 0 for `(?R)`.
+    p.group_nodes[0] = p.add(.Group { of: root, number: 0 })
+    p.find_tags()?
+    p.resolve(root)?
+    if p.calls {
+        for g in 0..p.group_nodes.len() {
+            let on: Vec<bool> = Vec.filled(p.group_nodes.len(), false)
+            if p.group_nodes[g] != 0 && p.recursion(p.group_nodes[g], g.to_u32(), true, mut on) & 6 != 0 { fail bad("never ending recursion") }
+        }
+    }
+    p.own(root)
+    p.look_behind(root)?
+    root
+}
+
+pub fn Pattern.empty() -> Pattern {
+    Pattern { d: [], p: 0, opts: 0, nodes: [], sets: [], words: [], tags: [], callouts: [], wanted: [], groups: 0, group_nodes: [], names: [], waiting: [], waiting_base: 0, tok: Tok {}, depth: 0, calls: false }
+}
+
+pub fn Pattern.kids(p: Pattern, n: u32) -> Vec<u32> {
+    match p.nodes[n.to_u64()] {
+        .List { of } | .Alt { of } => of.clone(),
+        .Repeat { of, .. } | .Group { of, .. } | .Atomic { of } | .Plain { of } | .Ahead { of, .. } | .Behind { of, .. } => [of],
+        .When { groups, cond, yes, no } => if groups.is_empty() { [cond, yes, no] } else { [yes, no] },
+        .Absent { of, then, .. } => [of, then],
+        _ => [],
+    }
+}
+
+pub fn Pattern.resolve(mut p: Pattern, n: u32) fails { BadPattern } {
+    p.check_references(n)?
+    p.resolve_calls(n)?
+}
+
+pub fn Pattern.check_references(p: Pattern, n: u32) fails { BadPattern } {
+    match p.nodes[n.to_u64()] { .Same { groups, .. } | .When { groups, .. } => { for g in groups { if g > p.groups { fail bad("invalid backref number/name") } } }, _ => {} }
+    for k in p.kids(n) { p.check_references(k)? }
+}
+
+pub fn Pattern.resolve_calls(mut p: Pattern, n: u32) fails { BadPattern } {
+    for k in p.kids(n) { p.resolve_calls(k)? }
+    let target: Option<u32> = match p.nodes[n.to_u64()] {
+        .Call { group, name, by_name } => {
+            let show: std.bytes.Bytes = std.bytes.Bytes.new()
+            show.push_bytes(name)
+            let g: u32 = group
+            if by_name {
+                let found: Vec<u32> = []
+                for (s, k) in p.names { if std.bytes.eq(s, name) { found.push(k) } }
+                if found.is_empty() { fail named("undefined name <%n> reference", name) }
+                if found.len() > 1 { fail named("multiplex definition name <%n> call", name) }
+                g = found[0]
+            } else if g > p.groups { fail named("undefined group <%n> reference", name) }
+            .Some(g)
+        },
+        _ => .None,
+    }
+    if target is .Some(g) { p.nodes[n.to_u64()] = .Call { group: g, name: [], by_name: false } }
+}
+
+priv fn named(msg: str, name: [u8]) -> BadPattern { let p: Pattern = Pattern.empty(); p.d = name.to_vec(); p.bad_name(msg, 0, name.len) }
+
+/// Whether group `g` calls itself from `n`: 1 if it can, 2 if it must, 4 if it does so without having taken anything.
+pub fn Pattern.recursion(p: Pattern, n: u32, g: u32, head: bool, mut on: Vec<bool>) -> u8 {
+    match p.nodes[n.to_u64()] {
+        .List { of } => {
+            let r: u8 = 0
+            let h: bool = head
+            for k in of { let x: u8 = p.recursion(k, g, h, mut on); if x & 4 != 0 { return x }; r |= x; if h && p.width(k, 0).0 > 0 { h = false } }
+            r
+        },
+        .Alt { of } => {
+            let some: u8 = 0
+            let must: u8 = 2
+            for k in of { let x: u8 = p.recursion(k, g, head, mut on); if x & 4 != 0 { return x }; some |= x & 1; must &= x }
+            some | must
+        },
+        .Repeat { of, low, high, .. } => { if high == 0 { return 0 }; let x: u8 = p.recursion(of, g, head, mut on); if low == 0 { x & ~2u8 } else { x } },
+        .Atomic { of } | .Plain { of } | .Ahead { of, .. } | .Behind { of, .. } => p.recursion(of, g, head, mut on),
+        .Group { of, number } => p.enter(of, number, g, head, mut on),
+        .Call { group, .. } => match p.nodes[p.group_nodes[group.to_u64()].to_u64()] { .Group { of, number } => { if number == g { return if head { 7 } else { 3 } }; p.enter(of, number, g, head, mut on) }, _ => 0 },
+        .When { groups, cond, yes, no } => {
+            let r: u8 = 0
+            let h: bool = head
+            if groups.is_empty() { r = p.recursion(cond, g, head, mut on); if r & 4 != 0 { return r }; if p.width(cond, 0).0 > 0 { h = false } }
+            let a: u8 = p.recursion(yes, g, h, mut on)
+            if a & 4 != 0 { return a }
+            let b: u8 = p.recursion(no, g, head, mut on)
+            if b & 4 != 0 { return b }
+            r | a | b & 1
+        },
+        _ => 0,
+    }
+}
+
+pub fn Pattern.enter(p: Pattern, of: u32, number: u32, g: u32, head: bool, mut on: Vec<bool>) -> u8 {
+    if on[number.to_u64()] { return 0 }
+    on[number.to_u64()] = true
+    let r: u8 = p.recursion(of, g, head, mut on)
+    on[number.to_u64()] = false
+    r
+}
+
+pub const WIDEST: u64 = 1_000_000_000
+
+/// The fewest and the most characters that `n` takes, and whether the first is certain.
+pub fn Pattern.width(p: Pattern, n: u32, depth: u64) -> (u64, u64, bool) {
+    if depth > 60 { return (0, WIDEST, false) }
+    match p.nodes[n.to_u64()] {
+        .Chars { cps, .. } => (cps.len(), cps.len(), true),
+        .Class { .. } | .Any => (1, 1, true),
+        .List { of } => { let a: u64 = 0; let b: u64 = 0; let s: bool = true; for k in of { let w: (u64, u64, bool) = p.width(k, depth + 1); a += w.0; b = std.num.min(b + w.1, WIDEST); s = s && w.2 }; (a, b, s) },
+        .Alt { of } => { let a: u64 = WIDEST; let b: u64 = 0; let s: bool = true; for k in of { let w: (u64, u64, bool) = p.width(k, depth + 1); if w.0 < a { a = w.0; s = w.2 } else if w.0 == a { s = s || w.2 }; b = std.num.max(b, w.1) }; (a, b, s) },
+        .Repeat { of, low, high, .. } => { let w: (u64, u64, bool) = p.width(of, depth + 1); (std.num.min(w.0 * low.to_u64(), WIDEST), if high == 0 || w.1 == 0 { 0 } else if high < 0 { WIDEST } else { std.num.min(w.1 * high.to_u64(), WIDEST) }, w.2 || low == 0) },
+        .Group { of, .. } | .Atomic { of } | .Plain { of } => p.width(of, depth + 1),
+        .When { groups, cond, yes, no } => {
+            let c: (u64, u64, bool) = if groups.is_empty() { p.width(cond, depth + 1) } else { (0, 0, true) }
+            let a: (u64, u64, bool) = p.width(yes, depth + 1)
+            let b: (u64, u64, bool) = p.width(no, depth + 1)
+            (std.num.min(c.0 + a.0, b.0), std.num.min(std.num.max(c.1 + a.1, b.1), WIDEST), c.2 && a.2 && b.2)
+        },
+        .Same { groups, .. } => { let w: (u64, u64, bool) = p.width(p.group_nodes[groups[0].to_u64()], depth + 10); (w.0, w.1, false) },
+        .Call { group, .. } => p.width(p.group_nodes[group.to_u64()], depth + 10),
+        .Absent { kind, .. } => (0, WIDEST, kind == 0),
+        .Empty | .Fail | .Mismatch | .Callout { .. } | .Keep => (0, 0, true),
+        // A place to be at can't be left out, although it takes nothing.
+        _ => (0, 0, false),
+    }
+}
+
+/// What may not stand in a look-behind. `not` for a negative one, where groups are refused too.
+pub fn Pattern.refused_behind(p: Pattern, n: u32, not: bool) -> bool {
+    let here: bool = match p.nodes[n.to_u64()] {
+        .Ahead { .. } => true,
+        .Absent { kind, .. } => kind >= 2,
+        .Behind { not: inner, .. } => inner && !not,
+        .Anchor { at } => at is .TextEnd || at is .LastLine,
+        .Group { .. } => not,
+        _ => false,
+    }
+    if here { return true }
+    for k in p.kids(n) { if p.refused_behind(k, not) { return true } }
+    false
+}
+
+/// What comes first in `n` for certain: a text or a class.
+pub fn Pattern.head(p: Pattern, n: u32) -> Option<u32> {
+    match p.nodes[n.to_u64()] {
+        .Chars { cps, .. } => if cps.is_empty() { .None } else { .Some(n) },
+        .Class { .. } => .Some(n),
+        .List { of } => if of.is_empty() { .None } else { p.head(of[0]) },
+        .Repeat { of, low, .. } => if low > 0 { p.head(of) } else { .None },
+        .Group { of, .. } | .Atomic { of } | .Plain { of } => p.head(of),
+        .Ahead { of, not } => if not { .None } else { p.head(of) },
+        _ => .None,
+    }
+}
+
+/// The characters below 128 that a text can begin with or a class has, whether it is sure to have none above, and
+/// whether it is a `\w` of its own, or a `\W`.
+pub fn Pattern.firsts(mut p: Pattern, n: u32) -> ([u64; 2], bool, bool, bool) {
+    let k: u32 = n
+    match p.nodes[n.to_u64()] {
+        .Chars { cps, fold } => { let c: u32 = cps[0]; if !fold { let s: CharSet = set_of([(c, c)]); return (s.low, c < 128, false, false) }; k = p.folded_class([(c, c)], false) },
+        _ => {},
+    }
+    let .Class { set, not } = p.nodes[k.to_u64()] else { return ([~0u64, ~0u64], false, false, false) }
+    let low: [u64; 2] = p.sets[set.to_u64()].low
+    let small: bool = true
+    for (_, b) in p.sets[set.to_u64()].ranges { if b >= 128 { small = false } }
+    let word: bool = p.words.contains(set)
+    (if not { [~low[0], ~low[1]] } else { low }, small && !not, word && !not, word && not)
+}
+
+/// Whether nothing can begin with both. Oniguruma looks closely only at what lies below 128.
+pub fn Pattern.exclusive(mut p: Pattern, x: u32, y: u32) -> bool {
+    let plain_x: Option<Vec<u32>> = match p.nodes[x.to_u64()] { .Chars { cps, fold } => if fold { .None } else { .Some(cps.clone()) }, _ => .None }
+    let plain_y: Option<Vec<u32>> = match p.nodes[y.to_u64()] { .Chars { cps, fold } => if fold { .None } else { .Some(cps.clone()) }, _ => .None }
+    if plain_x is .Some(a) {
+        if plain_y is .Some(b) { for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return true } }; return false }
+        return p.misses(y, a[0])
+    }
+    if plain_y is .Some(b) { return p.misses(x, b[0]) }
+    let a: ([u64; 2], bool, bool, bool) = p.firsts(x)
+    let b: ([u64; 2], bool, bool, bool) = p.firsts(y)
+    if (a.2 && b.3) || (a.3 && b.2) { return true }
+    (a.1 || b.1) && a.0[0] & b.0[0] == 0 && a.0[1] & b.0[1] == 0
+}
+
+pub fn Pattern.misses(mut p: Pattern, class: u32, c: u32) -> bool {
+    let k: u32 = class
+    match p.nodes[class.to_u64()] { .Chars { cps, .. } => { let x: u32 = cps[0]; k = p.folded_class([(x, x)], false) }, _ => {} }
+    let .Class { set, not } = p.nodes[k.to_u64()] else { return false }
+    p.sets[set.to_u64()].has(c) == not
+}
+
+/// Collects texts that every match holds, each a row of nodes that take one character. `row` is the one that goes on.
+pub fn Pattern.musts(mut p: Pattern, n: u32, mut row: Vec<u32>, mut all: Vec<Vec<u32>>) {
+    match p.nodes[n.to_u64()] {
+        .Empty | .Anchor { .. } | .Ahead { .. } | .Behind { .. } | .Keep | .Mismatch | .Callout { .. } | .Fail => {},
+        .Class { .. } => row.push(n),
+        .Chars { cps, fold } => {
+            let each: Vec<u32> = cps.clone()
+            for c in each {
+                let k: u32 = if fold { p.folded_class([(c, c)], false) } else { p.add(.Chars { cps: [c], fold: false }) }
+                let alone: bool = !fold || (p.nodes[k.to_u64()] is .Class { .. } && !in_long_fold(c))
+                if alone { row.push(k) } else { end_row(mut row, mut all) }
+            }
+        },
+        .List { of } => { let ks: Vec<u32> = of.clone(); for k in ks { p.musts(k, mut row, mut all) } },
+        .Group { of, .. } | .Atomic { of } | .Plain { of } => { let k: u32 = of; p.musts(k, mut row, mut all) },
+        .Repeat { of, low, high, .. } => {
+            let (k, least, most): (u32, i64, i64) = (of, low, high)
+            for _ in 0..std.num.min(least, 8) { p.musts(k, mut row, mut all) }
+            if most != least || least > 8 { end_row(mut row, mut all) }
+        },
+        .Alt { of } => {
+            // One of the characters that the alternatives need first.
+            let ks: Vec<u32> = of.clone()
+            end_row(mut row, mut all)
+            let ranges: Vec<(u32, u32)> = []
+            for k in ks {
+                let own: Vec<u32> = []
+                let each: Vec<Vec<u32>> = []
+                p.musts(k, mut own, mut each)
+                end_row(mut own, mut each)
+                if each.is_empty() { return }
+                match p.nodes[each[0][0].to_u64()] {
+                    .Chars { cps, .. } => ranges.push((cps[0], cps[0])),
+                    .Class { set, not } => { if not { return }; for x in p.sets[set.to_u64()].ranges { ranges.push(x) } },
+                    _ => return,
+                }
+            }
+            let c: u32 = p.class_node(ranges, false)
+            all.push([c])
+        },
+        _ => end_row(mut row, mut all),
+    }
+}
+
+priv fn end_row(mut row: Vec<u32>, mut all: Vec<Vec<u32>>) { if !row.is_empty() { all.push(row.clone()); row.clear() } }
+
+/// Whether `c` can be a part of what a single character folds to, like the `s` of `ß`.
+priv fn in_long_fold(c: u32) -> bool {
+    let f: [u32; 3] = folded(c)
+    let x: u32 = if f[0] == 0 { c } else { f[0] }
+    for g in FOLDS { if g[2] != 0 && (g[1] == x || g[2] == x || g[3] == x || g[0] == c) { return true } }
+    false
+}
+
+/// `a*b` never gives back an `a`, so it becomes `(?>a*)b`. That shows in look-behinds, which refuse it then.
+pub fn Pattern.own(mut p: Pattern, n: u32) {
+    for k in p.kids(n) { p.own(k) }
+    let of: Vec<u32> = match p.nodes[n.to_u64()] { .List { of: ks } => ks.clone(), _ => return }
+    for i in 1..of.len() {
+        let k: u32 = of[i - 1]
+        loop { match p.nodes[k.to_u64()] { .Group { of: inner, .. } => { k = inner }, _ => break } }
+        let body: u32 = 0
+        match p.nodes[k.to_u64()] { .Repeat { of: o, low, high, greedy } => { if !greedy || high != FOREVER || low > 1 { continue }; body = o }, _ => continue }
+        let strict: bool = match p.nodes[body.to_u64()] { .Chars { cps, .. } => !cps.is_empty(), .Class { .. } => true, _ => false }
+        if !strict { continue }
+        let .Some(y) = p.head(of[i]) else { continue }
+        if !p.exclusive(body, y) { continue }
+        let low: i64 = 0
+        match p.nodes[k.to_u64()] { .Repeat { low: l, .. } => { low = l }, _ => {} }
+        let inner: u32 = p.add(.Repeat { of: body, low, high: FOREVER, greedy: true })
+        p.nodes[k.to_u64()] = .Atomic { of: inner }
+    }
+}
+
+/// A repeat at the front of a look-behind needs to be there only as often as it must.
+pub fn Pattern.shorten(mut p: Pattern, n: u32) -> bool {
+    let of: u32 = 0
+    let least: i64 = 0
+    let greedy: bool = true
+    match p.nodes[n.to_u64()] { .Repeat { of: o, low, greedy: g, .. } => { of = o; least = low; greedy = g }, _ => return false }
+    let plain: bool = match p.nodes[of.to_u64()] { .Chars { .. } | .Class { .. } | .Any | .Same { .. } => true, _ => false }
+    if plain { p.nodes[n.to_u64()] = .Repeat { of, low: least, high: least, greedy } }
+    plain && least == 0
+}
+
+pub fn Pattern.look_behind(mut p: Pattern, n: u32) fails { BadPattern } {
+    let of: u32 = 0
+    let not: bool = false
+    match p.nodes[n.to_u64()] { .Behind { of: o, not: x, .. } => { of = o; not = x }, _ => { for k in p.kids(n) { p.look_behind(k)? }; return } }
+    if p.refused_behind(of, not) { fail bad("invalid pattern in look-behind") }
+    p.look_behind(of)?
+    let tops: Vec<u32> = match p.nodes[of.to_u64()] { .Alt { of: ks } => ks.clone(), _ => [of] }
+    for t in tops {
+        let parts: Vec<u32> = match p.nodes[t.to_u64()] { .List { of: ks } => ks.clone(), _ => [t] }
+        let gone: u64 = 0
+        for k in parts { if !p.shorten(k) { break }; gone += 1 }
+        // Oniguruma takes "all of it is gone" for the number of an error.
+        if parts.len() > 1 && gone == parts.len() { fail bad("undefined error code") }
+    }
+    let w: (u64, u64, bool) = p.width(of, 0)
+    if (w.1 < WIDEST && w.1 > 65_535) || w.0 > 65_535 { fail bad("invalid pattern in look-behind") }
+    if w.0 == 0 && w.2 && !p.holds_group(of) { p.nodes[n.to_u64()] = if not { .Fail } else { .Empty }; return }
+    if w.0 != w.1 { fail bad("invalid pattern in look-behind") }
+    p.nodes[n.to_u64()] = .Behind { of, not, chars: w.0 }
+}
+
+pub fn Pattern.has_absent(p: Pattern, n: u32) -> bool {
+    if p.nodes[n.to_u64()] is .Absent { kind, .. } { if kind < 2 { return true } }
+    for k in p.kids(n) { if p.has_absent(k) { return true } }
+    false
+}
+
+pub fn Pattern.holds_group(p: Pattern, n: u32) -> bool {
+    if p.nodes[n.to_u64()] is .Group { .. } { return true }
+    for k in p.kids(n) { if p.holds_group(k) { return true } }
+    false
+}

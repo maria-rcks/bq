@@ -1,0 +1,6 @@
+/// The system calls of the fast paths.
+Package {
+    name: "host"
+    src: "."
+    ffi: Ffi { symbols: ["lseek", "fcntl", "read", "close", "pipe2", "poll", "tee", "ioctl", "signal", "getrlimit", "bt_when_empty"] }
+}

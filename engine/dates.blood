@@ -1,0 +1,693 @@
+/// Dates as jq has them on glibc: `strptime`, `strftime`, `gmtime`, `localtime` and `mktime`. Written from the
+/// manual pages and from what the programs answer.
+namespace engine
+
+/// C's `struct tm`, with 32-bit fields that wrap as there.
+@derive(Copy)
+pub struct Tm { pub year: i32 = 0, pub mon: i32 = 0, pub day: i32 = 0, pub hour: i32 = 0, pub min: i32 = 0, pub sec: i32 = 0, pub wday: i32 = 0, pub yday: i32 = 0 }
+
+@derive(Copy)
+priv struct Kind { off: i64, dst: bool, name: u32 }
+
+/// When a rule of a `TZ` text changes the clock: `M` month.week.day, `J` a day that is never 29 February, or a day from 0.
+@derive(Copy)
+priv struct Change { how: u8, month: i64, week: i64, day: i64, at: i64 }
+
+@derive(Copy)
+priv struct Rule { std: u32, dst: u32, std_off: i64, dst_off: i64, has_dst: bool, start: Change, end: Change }
+
+/// The local time zone. `names` are what `%Z` prints outside and inside of summer time, and converting a date
+/// changes them.
+pub struct Zone {
+    ready: bool
+    times: Vec<i64>
+    kinds_at: Vec<u8>
+    kinds: Vec<Kind>
+    words: Vec<str>
+    rule: Option<Rule>
+    names: [u32; 2]
+}
+
+pub fn Zone.new() -> Zone { Zone { ready: false, times: [], kinds_at: [], kinds: [], words: [""], rule: .None, names: [0, 0] } }
+
+priv const DAY: i64 = 86_400
+/// Days before each month, in an ordinary year and then in a leap year.
+priv const BEFORE: [i64; 26] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365, 0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366]
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+priv fn floor_div(a: i64, b: i64) -> i64 { let q: i64 = a / b; if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q } }
+priv fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+priv fn leap(y: i64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+
+/// Days from 1970 to the first of January of `y`.
+priv fn year_start(y: i64) -> i64 {
+    let p: i64 = y - 1
+    p * 365 + floor_div(p, 4) - floor_div(p, 100) + floor_div(p, 400) - 719_162
+}
+
+/// C's cast of a double to an int on x86.
+pub fn c_int(x: f64) -> i32 { if x > -2147483649.0 && x < 2147483648.0 { x.to_i32() } else { std.i32.MIN } }
+pub fn c_long(x: f64) -> i64 { if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { x.to_i64() } else { std.i64.MIN } }
+
+/// The date `t` seconds after 1970, moved by `off`. `.None` when the year is too large for C.
+priv fn date_of(t: i64, off: i64) -> Option<Tm> {
+    let days: i64 = floor_div(t, DAY)
+    let rest: i64 = floor_mod(t, DAY) + off
+    while rest < 0 { rest += DAY; days -= 1 }
+    while rest >= DAY { rest -= DAY; days += 1 }
+    let y: i64 = 1970 + floor_div(days * 400, 146_097)
+    while year_start(y) > days { y -= 1 }
+    while year_start(y + 1) <= days { y += 1 }
+    if y - 1900 > 2_147_483_647 || y - 1900 < -2_147_483_648 { return .None }
+    let yday: i64 = days - year_start(y)
+    let row: u64 = if leap(y) { 13 } else { 0 }
+    let m: u64 = 0
+    while BEFORE[row + m + 1] <= yday { m += 1 }
+    .Some(Tm { year: (y - 1900).to_i32(), mon: m.to_i32(), day: (yday - BEFORE[row + m] + 1).to_i32(), hour: (rest / 3600).to_i32(), min: (rest / 60 % 60).to_i32(), sec: (rest % 60).to_i32(), wday: floor_mod(days + 4, 7).to_i32(), yday: yday.to_i32() })
+}
+
+/// The seconds from 1970 to `tm`, whatever is too large or negative in it.
+priv fn seconds_of(tm: Tm) -> i64 {
+    let mon: i64 = tm.mon.to_i64()
+    let y: i64 = tm.year.to_i64() + 1900 + floor_div(mon, 12)
+    let m: u64 = floor_mod(mon, 12).to_u64()
+    let days: i64 = year_start(y) + BEFORE[m + (if leap(y) { 13u64 } else { 0u64 })] + tm.day.to_i64() - 1
+    days * DAY + tm.hour.to_i64() * 3600 + tm.min.to_i64() * 60 + tm.sec.to_i64()
+}
+
+// The zone.
+
+pub fn Zone.word(mut z: Zone, d: [u8]) -> u32 { z.words.push(utf8_of(d)); (z.words.len() - 1).to_u32() }
+
+priv fn be32(d: [u8], at: u64) -> i64 { std.bytes.load_i32_be(d, at).to_i64() }
+
+/// Reads a compiled zone file. False when it is none.
+pub fn Zone.read_file(mut z: Zone, d: [u8]) -> bool {
+    if d.len < 44 || !std.bytes.starts_with(d, "TZif") { return false }
+    let at: u64 = 0
+    let wide: u64 = 4
+    if d[4] >= '2' {
+        at = 44 + (be32(d, 32) * 5 + be32(d, 36) * 6 + be32(d, 40) + be32(d, 28) * 8 + be32(d, 24) + be32(d, 20)).to_u64()
+        wide = 8
+        if at + 44 > d.len { return false }
+    }
+    let isut: u64 = be32(d, at + 20).to_u64()
+    let isstd: u64 = be32(d, at + 24).to_u64()
+    let leaps: u64 = be32(d, at + 28).to_u64()
+    let times: u64 = be32(d, at + 32).to_u64()
+    let kinds: u64 = be32(d, at + 36).to_u64()
+    let chars: u64 = be32(d, at + 40).to_u64()
+    let p: u64 = at + 44
+    if p + times * (wide + 1) + kinds * 6 + chars + leaps * (wide + 4) + isstd + isut > d.len || kinds == 0 { return false }
+    for i in 0..times { z.times.push(if wide == 8 { std.bytes.load_u64_be(d, p + i * 8).to_i64() } else { be32(d, p + i * 4) }) }
+    p += times * wide
+    for i in 0..times { z.kinds_at.push(d[p + i]) }
+    p += times
+    let text: u64 = p + kinds * 6
+    for i in 0..kinds {
+        let from: u64 = text + d[p + i * 6 + 5].to_u64()
+        let name: u32 = z.word(d[from..std.bytes.find_byte(d, from, d.len, 0)])
+        z.kinds.push(Kind { off: be32(d, p + i * 6), dst: d[p + i * 6 + 4] != 0, name })
+    }
+    if wide == 8 {
+        p = text + chars + leaps * 12 + isstd + isut
+        if p < d.len && d[p] == '\n' { let end: u64 = std.bytes.find_byte(d, p + 1, d.len, '\n'); z.rule = z.read_rule(d[p + 1..end]) }
+    }
+    for k in z.kinds { z.names[if k.dst { 1u64 } else { 0u64 }] = k.name }
+    if z.names[0] == 0 { z.names[0] = z.names[1] }
+    if z.names[1] == 0 { z.names[1] = z.names[0] }
+    true
+}
+
+priv fn zone_name(d: [u8], mut at: u64) -> Option<(u64, u64)> {
+    if at < d.len && d[at] == '<' {
+        let from: u64 = at + 1
+        let i: u64 = from
+        while i < d.len && (word_part(d[i]) && d[i] != '_' || d[i] == '+' || d[i] == '-') { i += 1 }
+        if i >= d.len || d[i] != '>' || i - from < 3 { return .None }
+        at = i + 1
+        return .Some((from, i))
+    }
+    let from: u64 = at
+    let i: u64 = from
+    while i < d.len && word_start(d[i]) && d[i] != '_' { i += 1 }
+    if i - from < 3 { return .None }
+    at = i
+    .Some((from, i))
+}
+
+priv fn small_number(d: [u8], mut at: u64) -> Option<i64> {
+    let from: u64 = at
+    let n: i64 = 0
+    while at < d.len && is_digit(d[at]) && at - from < 6 { n = n * 10 + (d[at] - '0').to_i64(); at += 1 }
+    if at == from { .None } else { .Some(n) }
+}
+
+/// `[+-]hh[:mm[:ss]]` in seconds.
+priv fn clock(d: [u8], mut at: u64) -> Option<i64> {
+    let neg: bool = at < d.len && d[at] == '-'
+    if at < d.len && (d[at] == '-' || d[at] == '+') { at += 1 }
+    let s: i64 = small_number(d, mut at)? * 3600
+    for unit in [60i64, 1i64] {
+        if at + 1 < d.len && d[at] == ':' && is_digit(d[at + 1]) { at += 1; s += (small_number(d, mut at) ?? 0) * unit } else { break }
+    }
+    .Some(if neg { -s } else { s })
+}
+
+priv fn change(d: [u8], mut at: u64) -> Option<Change> {
+    let c: Change = Change { how: 'D', month: 0, week: 0, day: 0, at: 7200 }
+    if at < d.len && d[at] == 'M' {
+        at += 1
+        c.how = 'M'
+        c.month = small_number(d, mut at)?
+        if at >= d.len || d[at] != '.' { return .None }
+        at += 1
+        c.week = small_number(d, mut at)?
+        if at >= d.len || d[at] != '.' { return .None }
+        at += 1
+        c.day = small_number(d, mut at)?
+        if c.month < 1 || c.month > 12 || c.week < 1 || c.week > 5 || c.day > 6 { return .None }
+    } else {
+        if at < d.len && d[at] == 'J' { at += 1; c.how = 'J' }
+        c.day = small_number(d, mut at)?
+    }
+    if at < d.len && d[at] == '/' { at += 1; c.at = clock(d, mut at)? }
+    .Some(c)
+}
+
+/// A rule such as `EST5EDT,M3.2.0,M11.1.0`. Without an offset it is Greenwich time under that name.
+pub fn Zone.read_rule(mut z: Zone, d: [u8]) -> Option<Rule> {
+    let at: u64 = 0
+    let none: Change = Change { how: 'D', month: 0, week: 0, day: 0, at: 0 }
+    let .Some(n) = zone_name(d, mut at) else { return .None }
+    let r: Rule = Rule { std: z.word(d[n.0..n.1]), dst: 0, std_off: 0, dst_off: 0, has_dst: false, start: none, end: none }
+    r.dst = r.std
+    let .Some(off) = clock(d, mut at) else { return .Some(r) }
+    r.std_off = -off
+    r.dst_off = r.std_off
+    let .Some(m) = zone_name(d, mut at) else { return .Some(r) }
+    r.dst = z.word(d[m.0..m.1])
+    r.has_dst = true
+    r.dst_off = r.std_off + 3600
+    if at < d.len && d[at] != ',' { if clock(d, mut at) is .Some(o) { r.dst_off = -o } }
+    r.start = Change { how: 'M', month: 3, week: 2, day: 0, at: 7200 }
+    r.end = Change { how: 'M', month: 11, week: 1, day: 0, at: 7200 }
+    if at < d.len && d[at] == ',' {
+        at += 1
+        if change(d, mut at) is .Some(a) {
+            r.start = a
+            if at < d.len && d[at] == ',' { at += 1; if change(d, mut at) is .Some(b) { r.end = b } }
+        }
+    }
+    .Some(r)
+}
+
+priv fn change_time(c: Change, y: i64) -> i64 {
+    // Up to 1970 glibc counts from the first day of that year, whichever year it is.
+    let start: i64 = if y > 1970 { year_start(y) } else { 0 }
+    let row: u64 = if leap(y) { 13 } else { 0 }
+    let day: i64 = start + c.day
+    if c.how == 'J' { day = start + c.day - 1 + (if leap(y) && c.day >= 60 { 1i64 } else { 0i64 }) }
+    if c.how == 'M' {
+        let first: i64 = start + BEFORE[row + (c.month - 1).to_u64()]
+        let size: i64 = BEFORE[row + c.month.to_u64()] - BEFORE[row + (c.month - 1).to_u64()]
+        let d: i64 = floor_mod(c.day - (year_start(y) - start + first + 4), 7)
+        for _ in 1..c.week { if d + 7 < size { d += 7 } }
+        day = first + d
+    }
+    day * DAY + c.at
+}
+
+/// Finds the zone: `TZ`, which names a file or is a rule itself, or the system's.
+pub fn Zone.open(mut z: Zone) needs { Sys, std.sys.Env } {
+    if z.ready { return }
+    z.ready = true
+    let tz: str = "/etc/localtime"
+    if std.sys.Env.var("TZ") is .Some(v) { tz = if v.is_empty() || v == ":" { "Universal" } else if v.starts_with(":") { v[1..].clone() } else { v.clone() } }
+    let dir: str = std.sys.Env.var_non_empty("TZDIR") ?? "/usr/share/zoneinfo"
+    let path: str = if tz.starts_with("/") { tz.clone() } else { "$dir/$tz" }
+    if read_small(path) is .Some(d) { if z.read_file(d.view_of()) { return } }
+    let .Some(r) = z.read_rule(tz) else { if tz == "/etc/localtime" || tz == "Universal" { let u: u32 = z.word("UTC"); z.names = [u, u] }; return }
+    z.rule = .Some(r)
+    z.names = [r.std, r.dst]
+    // Summer time without a word about when: then it changes as in the zone that the system names for that.
+    if r.has_dst && !tz.contains(",") { if read_small("$dir/posixrules") is .Some(d) { z.borrow_rules(d.view_of(), r) } }
+}
+
+/// Takes the changes of another zone, as glibc does: summer time begins as much later as the zones lie apart, and
+/// ends later by the whole offset. Behind the last change it goes by the other zone's clock as it stands.
+pub fn Zone.borrow_rules(mut z: Zone, d: [u8], r: Rule) {
+    let o: Zone = Zone.new()
+    if !o.read_file(d) { return }
+    z.kinds = [Kind { off: r.std_off, dst: false, name: r.std }, Kind { off: r.dst_off, dst: true, name: r.dst }]
+    let theirs: i64 = 0
+    let summer: i64 = 0
+    for i in 0..o.times.len() { let k: Kind = o.kinds[o.kinds_at[i].to_u64()]; if k.dst { summer = k.off } else { theirs = k.off } }
+    let same: bool = theirs == r.std_off && summer == r.dst_off
+    for i in 0..o.times.len() {
+        let k: Kind = o.kinds[o.kinds_at[i].to_u64()]
+        z.times.push(o.times[i] + (if same { 0 } else if k.dst { r.std_off - theirs } else { r.dst_off }))
+        z.kinds_at.push(if k.dst { 1 } else { 0 })
+    }
+    if o.rule is .Some(x) { z.rule = .Some(Rule { std: r.std, dst: r.dst, ..x }) }
+}
+
+/// The offset at `t` and whether it is summer time, from the rule.
+pub fn Rule.at(r: Rule, t: i64) -> (i64, bool) {
+    if !r.has_dst { return (r.std_off, false) }
+    let days: i64 = floor_div(t + r.std_off, DAY)
+    let y: i64 = 1970 + floor_div(days * 400, 146_097)
+    while year_start(y) > days { y -= 1 }
+    while year_start(y + 1) <= days { y += 1 }
+    let a: i64 = change_time(r.start, y) - r.std_off
+    let b: i64 = change_time(r.end, y) - r.dst_off
+    let dst: bool = if a > b { !(t >= b && t < a) } else { t >= a && t < b }
+    (if dst { r.dst_off } else { r.std_off }, dst)
+}
+
+/// The same from the file, and how that leaves the names.
+pub fn Zone.at(mut z: Zone, t: i64, names: bool) -> (i64, bool) {
+    let n: u64 = z.times.len()
+    if z.kinds.is_empty() || (n > 0 && t >= z.times[n - 1] && z.rule is .Some(_)) || (n == 0 && z.rule is .Some(_)) {
+        let .Some(r) = z.rule else { return (0, false) }
+        if names { z.names = [r.std, r.dst] }
+        return r.at(t)
+    }
+    let i: u64 = 0
+    if n > 0 && t >= z.times[0] {
+        let hi: u64 = n
+        while hi - i > 1 { let mid: u64 = (i + hi) / 2; if z.times[mid] <= t { i = mid } else { hi = mid } }
+        i += 1
+    }
+    let k: Kind = z.kinds[0]
+    if i > 0 { k = z.kinds[z.kinds_at[i - 1].to_u64()] } else { for x in z.kinds { if !x.dst { k = x; break } } }
+    if names {
+        let found: [u32; 2] = [0, 0]
+        found[if k.dst { 1u64 } else { 0u64 }] = k.name
+        let j: u64 = i
+        while j < n && (found[0] == 0 || found[1] == 0) {
+            let x: Kind = z.kinds[z.kinds_at[j].to_u64()]
+            let s: u64 = if x.dst { 1 } else { 0 }
+            if found[s] == 0 { found[s] = x.name }
+            j += 1
+        }
+        if found[0] == 0 { found[0] = found[1] }
+        if found[1] == 0 { found[1] = found[0] }
+        z.names = found
+    }
+    (k.off, k.dst)
+}
+
+/// The moment that `tm` is in local time, taken as winter time.
+pub fn Zone.moment(mut z: Zone, tm: Tm) -> i64 {
+    let want: i64 = seconds_of(tm)
+    let r: i64 = z.winter_moment(want)
+    let _ = z.at(r, true)
+    r
+}
+
+pub fn Zone.winter_moment(mut z: Zone, want: i64) -> i64 {
+    let near: [(i64, bool); 2] = [z.at(want - DAY, false), z.at(want + DAY, false)]
+    for o in near { let then: (i64, bool) = z.at(want - o.0, false); if then.0 == o.0 && !then.1 { return want - o.0 } }
+    let summer: bool = false
+    for o in near { let then: (i64, bool) = z.at(want - o.0, false); if then.0 == o.0 { summer = true } }
+    // The clock never showed this, because it was put forward then.
+    if !summer { for o in near { if !o.1 { return want - o.0 } } }
+    // Summer time wasn't meant, so what counts is the winter time nearest to it.
+    let t: i64 = want - near[0].0
+    let d: i64 = 601_200
+    while d < 536_454_000 {
+        for s in [-d, d] { let o: (i64, bool) = z.at(t + s, false); if !o.1 { return want - o.0 } }
+        d += 601_200
+    }
+    // None is near enough, so summer time counts as one hour.
+    t + 3_600
+}
+
+// jq's functions.
+
+pub fn Heap.of_tm(mut h: Heap, tm: Tm, part: f64) -> V {
+    h.array_of([num_of(tm.year.to_i64() + 1900), num_of(tm.mon.to_i64()), num_of(tm.day.to_i64()), num_of(tm.hour.to_i64()), num_of(tm.min.to_i64()),
+        num(tm.sec.to_f64() + part), num_of(tm.wday.to_i64()), num_of(tm.yday.to_i64())])
+}
+
+/// `gmtime` for no zone, else `localtime`. Uses up `v`.
+pub fn Heap.broken_down(mut h: Heap, v: V, mut z: Zone, local: bool) -> V {
+    if v.kind != NUMBER { h.drop(v); return h.fail_with(if local { "localtime() requires numeric inputs" } else { "gmtime() requires numeric inputs" }) }
+    let x: f64 = h.f64_of(v)
+    h.drop(v)
+    let t: i64 = c_long(x)
+    // Far beyond what a year can say, and safely within what can be reckoned with.
+    if t > 70_000_000_000_000_000 || t < -70_000_000_000_000_000 { return h.fail_with("error converting number of seconds since epoch to datetime") }
+    let off: i64 = if local { z.at(t, true).0 } else { 0 }
+    let .Some(tm) = date_of(t, off) else { return h.fail_with("error converting number of seconds since epoch to datetime") }
+    h.of_tm(tm, x - x.floor())
+}
+
+pub fn Heap.to_tm(mut h: Heap, v: V) -> Option<Tm> {
+    let f: [i32; 8] = [0i32; 8]
+    for i in 0..8u64 {
+        if i >= v.len.to_u64() { return .None }
+        let x: V = h.at(v, i)
+        if x.kind != NUMBER { return .None }
+        f[i] = c_int(h.f64_of(x))
+    }
+    .Some(Tm { year: f[0].wrapping_sub(1900), mon: f[1], day: f[2], hour: f[3], min: f[4], sec: f[5], wday: f[6], yday: f[7] })
+}
+
+pub fn Heap.mktime(mut h: Heap, v: V) -> V {
+    if v.kind != ARRAY { h.drop(v); return h.fail_with("mktime requires array inputs") }
+    let tm: Option<Tm> = if v.len < 6 { .None } else { h.to_tm(v) }
+    h.drop(v)
+    let .Some(t) = tm else { return h.fail_with("mktime requires parsed datetime inputs") }
+    let s: i64 = seconds_of(t)
+    if s == -1 { return h.fail_with("invalid gmtime representation") }
+    if s == -2 { return h.fail_with("mktime not supported on this platform") }
+    num_of(s)
+}
+
+pub fn Heap.strftime(mut h: Heap, given: V, fmt: V, mut z: Zone, local: bool) -> V {
+    let name: str = if local { "strflocaltime/1" } else { "strftime/1" }
+    let v: V = given
+    if v.kind == NUMBER {
+        v = h.broken_down(v, mut z, local)
+        if v.kind == INVALID { h.drop(fmt); return v }
+    } else if v.kind != ARRAY { return h.refuse(v, fmt, "$name requires parsed datetime inputs") }
+    else if fmt.kind != STRING { return h.refuse(v, fmt, "$name requires a string format") }
+    let .Some(tm) = h.to_tm(v) else { return h.refuse(v, fmt, "$name requires parsed datetime inputs") }
+    h.drop(v)
+    // With a number jq doesn't look whether the format is text, and stops the hard way.
+    if fmt.kind != STRING { h.drop(fmt); return h.fail_with("$name requires a string format") }
+    let f: Vec<u8> = h.c_bytes(fmt).to_vec()
+    h.drop(fmt)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_date(mut out, f, tm, mut z, false)
+    if out.len() == 0 || out.len() >= f.len() + 100 { return h.fail_with("$name: unknown system failure") }
+    h.text_of(out.view_of())
+}
+
+/// Puts `n` with at least `digits` digits. `pad` is what fills up, 0 for the usual, `-` for nothing.
+priv fn push_padded(mut out: std.bytes.Bytes, n: i64, digits: u64, usual: u8, pad: u8, width: u64) {
+    let s: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.push_u64((if n < 0 { -n } else { n }).to_u64())
+    // A width is kept even where nothing should fill up.
+    let fill: u8 = if pad == 0 { usual } else if pad == '-' && width > 0 { '_' } else { pad }
+    let size: u64 = if pad == '-' { width } else { std.num.max(digits, width) }
+    let have: u64 = s.len() + (if n < 0 { 1u64 } else { 0u64 })
+    if fill == '_' { for _ in have..std.num.max(size, have) { out.push_byte(' ') } }
+    if n < 0 { out.push_byte('-') }
+    if fill == '0' { for _ in have..std.num.max(size, have) { out.push_byte('0') } }
+    out.push_bytes(s.view_of())
+}
+
+priv fn is_in(c: u8, s: str) -> bool { let d: [u8] = s; c != 0 && std.bytes.find_byte(d, 0, d.len, c) < d.len }
+
+priv fn push_date(mut out: std.bytes.Bytes, f: [u8], tm: Tm, mut z: Zone, upper: bool) {
+    let i: u64 = 0
+    let year: i64 = tm.year.wrapping_add(1900).to_i64()
+    while i < f.len {
+        if f[i] != '%' { let c: u8 = f[i]; out.push_byte(if upper && c >= 'a' && c <= 'z' { c - 32 } else { c }); i += 1; continue }
+        let from: u64 = i
+        i += 1
+        let pad: u8 = 0
+        let up: bool = upper
+        let swap: bool = false
+        while i < f.len {
+            let c: u8 = f[i]
+            if c == '_' || c == '-' || c == '0' { pad = c } else if c == '^' { up = true } else if c == '#' { swap = true } else { break }
+            i += 1
+        }
+        let width: u64 = 0
+        while i < f.len && is_digit(f[i]) { width = std.num.min(width * 10 + (f[i] - '0').to_u64(), 100_000); i += 1 }
+        let modified: u8 = 0
+        if i < f.len && (f[i] == 'E' || f[i] == 'O') { modified = f[i]; i += 1 }
+        let c: u8 = if i < f.len { f[i] } else { 0 }
+        let h12: i64 = if tm.hour > 12 { tm.hour.to_i64() - 12 } else if tm.hour == 0 { 12 } else { tm.hour.to_i64() }
+        // The digits it usually has, what fills them up, and the number.
+        let n: Option<(i64, u64, u8)> = match c {
+            'C' => .Some((floor_div(year, 100), 2, '0')),
+            'd' => .Some((tm.day.to_i64(), 2, '0')),
+            'e' => .Some((tm.day.to_i64(), 2, '_')),
+            'g' | 'G' | 'V' => { let w: (i64, i64) = iso_week(tm, year); .Some(if c == 'V' { (w.1, 2, '0') } else if c == 'G' { (w.0, 1, '0') } else { (floor_mod(w.0, 100), 2, '0') }) },
+            'H' => .Some((tm.hour.to_i64(), 2, '0')),
+            'I' => .Some((h12, 2, '0')),
+            'j' => .Some((tm.yday.to_i64() + 1, 3, '0')),
+            'k' => .Some((tm.hour.to_i64(), 2, '_')),
+            'l' => .Some((h12, 2, '_')),
+            'm' => .Some((tm.mon.to_i64() + 1, 2, '0')),
+            'M' => .Some((tm.min.to_i64(), 2, '0')),
+            'S' => .Some((tm.sec.to_i64(), 2, '0')),
+            'u' => .Some(((tm.wday.to_i64() + 6) % 7 + 1, 1, '0')),
+            'U' => .Some(((tm.yday.to_i64() - tm.wday.to_i64() + 7) / 7, 2, '0')),
+            'w' => .Some((tm.wday.to_i64(), 1, '0')),
+            'W' => .Some(((tm.yday.to_i64() - (tm.wday.to_i64() + 6) % 7 + 7) / 7, 2, '0')),
+            'y' => .Some((floor_mod(year, 100), 2, '0')),
+            'Y' => .Some((year, 1, '0')),
+            _ => .None,
+        }
+        let bad: bool = (modified == 'E' && !is_in(c, "cCnpPrRstTuxXyYzZ")) || (modified == 'O' && !is_in(c, "bBhCdegGHIjklmMnpPrRsStTuUVwWyzZ"))
+        if !bad { if n is .Some(x) { push_padded(mut out, x.0, x.1, x.2, pad, width); i += 1; continue } }
+        let text: std.bytes.Bytes = std.bytes.Bytes.new()
+        let known: bool = !bad
+        let sub: str = match c { 'c' => "%a %b %e %H:%M:%S %Y", 'D' | 'x' => "%m/%d/%y", 'F' => "%Y-%m-%d", 'R' => "%H:%M", 'r' => "%I:%M:%S %p", 'T' | 'X' => "%H:%M:%S", _ => "" }
+        if bad {} else if !sub.is_empty() { push_date(mut text, sub, tm, mut z, up); up = false; swap = false }
+        else if c == 'a' || c == 'A' {
+            if swap { up = true; swap = false }
+            let s: str = if tm.wday >= 0 && tm.wday <= 6 { DAYS[tm.wday.to_u64()].clone() } else { "?" }
+            text.push_str(if c == 'a' && s.len() > 3 { s[0..3].clone() } else { s })
+        } else if c == 'b' || c == 'B' || c == 'h' {
+            if swap { up = true; swap = false }
+            let s: str = if tm.mon >= 0 && tm.mon <= 11 { MONTHS[tm.mon.to_u64()].clone() } else { "?" }
+            text.push_str(if c != 'B' && s.len() > 3 { s[0..3].clone() } else { s })
+        } else if c == 'p' || c == 'P' { text.push_str(if tm.hour > 11 { "PM" } else { "AM" }); if c == 'P' { swap = true } }
+        else if c == 'n' { text.push_byte('\n') }
+        else if c == 't' { text.push_byte('\t') }
+        else if c == '%' { text.push_byte('%') }
+        else if c == 's' { text.push_i64(z.moment(tm)) }
+        else if c == 'z' {
+            // The sign is filled up to one place less than the whole, and then the digits are again.
+            if width > 1 { for _ in 1..width { out.push_byte(if pad == '0' { '0' } else { ' ' }) } }
+            out.push_byte('+')
+            push_padded(mut out, 0, 4, '0', if pad == '-' && width > 0 { 0 } else { pad }, width)
+            i += 1
+            continue
+        }
+        else if c == 'Z' { text.push_str(z.words[z.names[0].to_u64()]) }
+        else { known = false }
+        if !known {
+            // Not a format: it stays as it is, from the last `%` on, filled up like one.
+            if i < f.len { i += 1 }
+            let k: u64 = i - 1
+            while f[k] != '%' { k -= 1 }
+            for _ in i - k..std.num.max(width, i - k) { out.push_byte(if pad == '0' { '0' } else { ' ' }) }
+            for b in f[k..i] { out.push_byte(if up && b >= 'a' && b <= 'z' { b - 32 } else { b }) }
+            continue
+        }
+        i += 1
+        if text.len() < width { for _ in text.len()..width { out.push_byte(if pad == '0' { '0' } else { ' ' }) } }
+        for b in text.view_of() { out.push_byte(if swap && b >= 'A' && b <= 'Z' { b + 32 } else if up && !swap && b >= 'a' && b <= 'z' { b - 32 } else { b }) }
+    }
+}
+
+/// The year and the week by ISO 8601.
+priv fn iso_week(tm: Tm, year: i64) -> (i64, i64) {
+    let w: i64 = tm.wday.to_i64()
+    let days: i64 = from_monday(tm.yday.to_i64(), w)
+    if days < 0 { let p: i64 = year - 1; return (p, from_monday(tm.yday.to_i64() + (if leap(p) { 366i64 } else { 365i64 }), w) / 7 + 1) }
+    let next: i64 = from_monday(tm.yday.to_i64() - (if leap(year) { 366i64 } else { 365i64 }), w)
+    if next >= 0 { return (year + 1, next / 7 + 1) }
+    (year, days / 7 + 1)
+}
+
+/// How many days `yday` lies behind the Monday of the first ISO week.
+priv fn from_monday(yday: i64, wday: i64) -> i64 { yday - (yday - wday + 25) % 7 + 3 }
+
+// Reading dates.
+
+priv struct Seen {
+    pm: bool = false, h12: bool = false, century: i64 = -1, want_century: bool = false, wants_days: bool = false
+    wday: bool = false, yday: bool = false, mon: bool = false, day: bool = false, uweek: bool = false, wweek: bool = false, week: i64 = 0, digits: u8 = 0
+}
+
+priv fn c_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// A number of at most `most` digits, from `low` to `high`, with spaces before it.
+priv fn take_number(d: [u8], mut at: u64, low: i64, high: i64, most: u64) -> Option<i64> {
+    while at < d.len && d[at] == ' ' { at += 1 }
+    if at >= d.len || !is_digit(d[at]) { return .None }
+    let n: i64 = 0
+    let k: u64 = 0
+    while k < most && at < d.len && is_digit(d[at]) && (k == 0 || n * 10 <= high) { n = n * 10 + (d[at] - '0').to_i64(); at += 1; k += 1 }
+    if n < low || n > high { .None } else { .Some(n) }
+}
+
+/// Which of `names` stands at `at`, whole or by its first three letters.
+priv fn take_name(d: [u8], mut at: u64, names: [str]) -> Option<i64> {
+    for i in 0..names.len {
+        for s in [names[i].clone(), names[i][0..3].clone()] {
+            if at + s.len() <= d.len && same_letters_any(d[at..at + s.len()], s) { at += s.len(); return .Some(i.to_i64()) }
+        }
+    }
+    .None
+}
+
+priv fn same_letters_any(d: [u8], s: str) -> bool {
+    let e: [u8] = s
+    for i in 0..d.len { if (d[i] | 32) != (e[i] | 32) { return false } }
+    true
+}
+
+priv fn read_date(d: [u8], mut at: u64, f: [u8], mut tm: Tm, mut s: Seen, mut z: Zone) -> bool {
+    let i: u64 = 0
+    while i < f.len {
+        let c: u8 = f[i]
+        if c_space(c) { while at < d.len && c_space(d[at]) { at += 1 }; i += 1; continue }
+        if c != '%' { if at >= d.len || d[at] != c { return false }; at += 1; i += 1; continue }
+        i += 1
+        while i < f.len && (f[i] == '-' || f[i] == '_' || f[i] == '^' || f[i] == '#' || is_digit(f[i])) { i += 1 }
+        if i < f.len && f[i] == 'O' {
+            i += 1
+            if i >= f.len || !is_in(f[i], "bBhdeHImMSUVwWy") { return false }
+            // glibc looks for other digits first, and takes plain ones in their place only once.
+            if !is_in(f[i], "bBh") && s.digits != 2 { if s.digits == 1 { return false }; s.digits = 1 }
+        } else if i < f.len && f[i] == 'E' {
+            i += 1
+            if i >= f.len || !is_in(f[i], "cCxXyY") { return false }
+            // The same for eras: when there are none, all that follows is read plainly.
+            if is_in(f[i], "CyY") && s.digits != 2 {
+                if f[i] == 'y' { let .Some(_) = take_number(d, mut at, 0, 9999, 4) else { return false } }
+                if s.digits == 1 { return false }
+                s.digits = 2
+            }
+        }
+        if i >= f.len { return false }
+        let k: u8 = f[i]
+        i += 1
+        let sub: str = match k { 'c' => "%a %b %e %H:%M:%S %Y", 'D' | 'x' => "%m/%d/%y", 'F' => "%Y-%m-%d", 'R' => "%H:%M", 'r' => "%I:%M:%S %p", 'T' | 'X' => "%H:%M:%S", _ => "" }
+        if !sub.is_empty() {
+            if !read_date(d, mut at, sub, mut tm, mut s, mut z) { return false }
+            if k != 'R' && k != 'r' && k != 'T' && k != 'X' { s.wants_days = true }
+            continue
+        }
+        if k == '%' { if at >= d.len || d[at] != '%' { return false }; at += 1; continue }
+        if k == 'n' || k == 't' { while at < d.len && c_space(d[at]) { at += 1 }; continue }
+        if k == 'a' || k == 'A' { let .Some(n) = take_name(d, mut at, DAYS) else { return false }; tm.wday = n.to_i32(); s.wday = true; continue }
+        if k == 'b' || k == 'B' || k == 'h' { let .Some(n) = take_name(d, mut at, MONTHS) else { return false }; tm.mon = n.to_i32(); s.mon = true; s.wants_days = true; continue }
+        if k == 'p' {
+            if at + 2 > d.len { return false }
+            if same_letters_any(d[at..at + 2], "am") { s.pm = false } else if same_letters_any(d[at..at + 2], "pm") { s.pm = true } else { return false }
+            at += 2
+            continue
+        }
+        if k == 'Z' { while at < d.len && c_space(d[at]) { at += 1 }; while at < d.len && !c_space(d[at]) { at += 1 }; continue }
+        if k == 'z' {
+            while at < d.len && d[at] == ' ' { at += 1 }
+            if at < d.len && d[at] == 'Z' { at += 1; continue }
+            if at >= d.len || (d[at] != '+' && d[at] != '-') { return false }
+            at += 1
+            let n: u64 = 0
+            let x: i64 = 0
+            while n < 4 && at < d.len && is_digit(d[at]) {
+                x = x * 10 + (d[at] - '0').to_i64()
+                n += 1
+                at += 1
+                if n == 2 && at < d.len && d[at] == ':' { at += 1 }
+            }
+            if n == 2 { x *= 100 } else if n != 4 { return false }
+            if x % 100 >= 60 { return false }
+            continue
+        }
+        if k == 's' {
+            if at >= d.len || !is_digit(d[at]) { return false }
+            let t: i64 = 0
+            while at < d.len && is_digit(d[at]) { if t < 100_000_000_000_000_000 { t = t * 10 + (d[at] - '0').to_i64() }; at += 1 }
+            if t > 70_000_000_000_000_000 { return false }
+            let off: i64 = z.at(t, true).0
+            let .Some(x) = date_of(t, off) else { return false }
+            tm = x
+            continue
+        }
+        if k == 'G' { if at >= d.len || !is_digit(d[at]) { return false }; while at < d.len && is_digit(d[at]) { at += 1 }; continue }
+        let (low, high, most): (i64, i64, u64) = match k {
+            'C' => (0, 99, 2), 'd' | 'e' => (1, 31, 2), 'k' | 'H' => (0, 23, 2), 'l' | 'I' => (1, 12, 2), 'j' => (1, 366, 3), 'm' => (1, 12, 2), 'M' => (0, 59, 2),
+            'S' => (0, 61, 2), 'u' => (1, 7, 1), 'g' => (0, 99, 2), 'U' | 'V' | 'W' => (0, 53, 2), 'w' => (0, 6, 1), 'y' => (0, 99, 2), 'Y' => (0, 9999, 4),
+            _ => return false,
+        }
+        let .Some(n) = take_number(d, mut at, low, high, most) else { return false }
+        match k {
+            'C' => { s.century = n; s.wants_days = true },
+            'd' | 'e' => { tm.day = n.to_i32(); s.day = true; s.wants_days = true },
+            'k' | 'H' => { tm.hour = n.to_i32(); s.h12 = false },
+            'l' | 'I' => { tm.hour = (n % 12).to_i32(); s.h12 = true },
+            'j' => { tm.yday = (n - 1).to_i32(); s.yday = true },
+            'm' => { tm.mon = (n - 1).to_i32(); s.mon = true; s.wants_days = true },
+            'M' => { tm.min = n.to_i32() },
+            'S' => { tm.sec = n.to_i32() },
+            'u' | 'w' => { tm.wday = (n % 7).to_i32(); s.wday = true },
+            'U' => { s.week = n; s.uweek = true },
+            'W' => { s.week = n; s.wweek = true },
+            'y' => { tm.year = (if n >= 69 { n } else { n + 100 }).to_i32(); s.want_century = true; s.wants_days = true },
+            'Y' => { tm.year = (n - 1900).to_i32(); s.want_century = false; s.century = -1; s.wants_days = true },
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn weekday(tm: Tm) -> i32 {
+    let y: i64 = tm.year.to_i64() + 1900
+    let days: i64 = year_start(y) + BEFORE[(if leap(y) { 13i64 } else { 0i64 } + tm.mon.to_i64()).to_u64()] + tm.day.to_i64() - 1
+    // C's division rounds the leap days before the year 0 the other way.
+    floor_mod(days + 4 + (if y == 0 && tm.mon < 2 { 1i64 } else { 0i64 }), 7).to_i32()
+}
+
+pub fn Heap.strptime(mut h: Heap, a: V, b: V, mut z: Zone) -> V {
+    if a.kind != STRING || b.kind != STRING { return h.refuse(a, b, "strptime/1 requires string inputs and arguments") }
+    let d: Vec<u8> = h.c_bytes(a).to_vec()
+    let f: Vec<u8> = h.c_bytes(b).to_vec()
+    h.drop(a)
+    h.drop(b)
+    let tm: Tm = Tm { wday: 8, yday: 367 }
+    let s: Seen = Seen {}
+    let at: u64 = 0
+    let ok: bool = read_date(d, mut at, f, mut tm, mut s, mut z)
+    if !ok || (at < d.len() && !c_space(d[at])) {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("date \"")
+        out.push_bytes(d)
+        out.push_str("\" does not match format \"")
+        out.push_bytes(f)
+        out.push_byte('"')
+        return h.fail_bytes(out)
+    }
+    if s.h12 && s.pm { tm.hour += 12 }
+    if s.century != -1 { tm.year = (if s.want_century { tm.year.to_i64() % 100 + (s.century - 19) * 100 } else { (s.century - 19) * 100 }).to_i32() }
+    let row: i64 = if leap(tm.year.to_i64() + 1900) { 13 } else { 0 }
+    if s.wants_days && !s.wday {
+        if !(s.mon && s.day) && s.yday { month_from_day(mut tm, row, s) }
+        tm.wday = weekday(tm)
+    }
+    if s.wants_days && !s.yday { tm.yday = (BEFORE[(row + tm.mon.to_i64()).to_u64()] + tm.day.to_i64() - 1).to_i32() }
+    if (s.uweek || s.wweek) && s.wday {
+        let was: i32 = tm.wday
+        let shift: i64 = if s.uweek { 0 } else { 1 }
+        let jan: i64 = weekday(Tm { day: 1, mon: 0, ..tm }).to_i64()
+        if !s.yday { tm.yday = ((7 - (jan - shift)) % 7 + (s.week - 1) * 7 + (was.to_i64() - shift + 7) % 7).to_i32() }
+        if !s.day || !s.mon { month_from_day(mut tm, row, s) }
+    }
+    if tm.wday == 8 && tm.day != 0 { tm.wday = weekday(tm) }
+    if tm.yday == 367 && tm.day != 0 { tm.yday = (BEFORE[tm.mon.to_u64()] + (if tm.mon > 1 && row > 0 { 1i64 } else { 0i64 }) + tm.day.to_i64() - 1).to_i32() }
+    let r: V = h.of_tm(tm, 0.0)
+    if at < d.len() { let rest: V = h.text_of(d.view_of()[at..d.len()]); r = h.append(r, rest) }
+    r
+}
+
+/// The month and the day of `tm.yday`. A day behind the end of the year runs on into the table of leap years.
+priv fn month_from_day(mut tm: Tm, row: i64, s: Seen) {
+    let m: i64 = 0
+    let yday: i64 = tm.yday.to_i64()
+    while row + m < 26 && BEFORE[(row + m).to_u64()] <= yday { m += 1 }
+    if !s.mon { tm.mon = (m - 1).to_i32() }
+    if !s.day { let at: i64 = row + m - 1; tm.day = (yday - (if at < 0 { 0i64 } else { BEFORE[at.to_u64()] }) + 1).to_i32() }
+}

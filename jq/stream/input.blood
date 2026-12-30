@@ -26,7 +26,7 @@ priv fn refill_host_source(
         .Stdin => try {
             std.sys.Stdio.read_in(mut data)? == 0
         } catch {
-            std.sys.IoError { kind, .. } => fail io("<stdin>", original.words_for(kind)),
+            std.sys.IoError { kind, .. } => fail io("<stdin>", engine.words_for(kind)),
         },
         .File { path } => try {
             // The evaluator's Vec cannot own a linear Fd. Only this
@@ -39,7 +39,7 @@ priv fn refill_host_source(
             defer { fd = .Some(std.os.into_raw(move handle)) }
             std.sys.Fs.read_some(handle, mut data)? == 0
         } catch {
-            std.sys.IoError { kind, .. } => fail io(path.display_safe(), original.words_for(kind)),
+            std.sys.IoError { kind, .. } => fail io(path.display_safe(), engine.words_for(kind)),
         },
     }
 }

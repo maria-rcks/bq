@@ -1,0 +1,738 @@
+/// Values as jq holds them: small handles that are copied freely, with what is large in shared cells that
+/// count their holders. A cell with one holder is changed in place, any other is copied first.
+///
+/// jq shows here and there whether two values are the same piece of memory: in what counts as a path, and in
+/// `==` with a `nan` inside. So numbers carry the serial number of the place they were read from, and a slice
+/// of an array shares its cell until it starts beyond 65,535 items, both as in jq.
+namespace engine
+
+pub const INVALID: u8 = 0
+pub const NULL: u8 = 1
+pub const FALSE: u8 = 2
+pub const TRUE: u8 = 3
+pub const NUMBER: u8 = 4
+pub const STRING: u8 = 5
+pub const ARRAY: u8 = 6
+pub const OBJECT: u8 = 7
+
+/// How a number is held: worked out, read and the same to print either way, or read with its own text.
+pub const COMPUTED: u8 = 0
+pub const READ: u8 = 1
+pub const EXACT: u8 = 2
+
+/// An invalid value with a message. Without one it is the end of something, or `empty`.
+pub const WITH_MESSAGE: u8 = 1
+
+pub const INT_MAX: i64 = 2_147_483_647
+pub const INT_MIN: i64 = -2_147_483_648
+/// jq's own limits.
+pub const MOST_ITEMS: i64 = 536_870_911
+pub const LONGEST_TEXT: u64 = 2_147_483_637
+pub const DEEPEST: u64 = 10_000
+
+pub const NOWHERE: u32 = 0xffff_ffff
+
+/// `bits` is a double's bits or the number of a cell. `off` and `len` belong to arrays; for a number that was
+/// read, `len` is its serial number.
+@derive(Copy)
+pub struct V { pub kind: u8, pub form: u8, pub off: u16, pub len: u32, pub bits: u64 }
+
+pub struct Text { pub s: str, pub rc: u32, pub hash: u32 }
+pub struct List { pub items: Vec<V>, pub rc: u32 }
+@derive(Copy)
+pub struct Slot { pub key: u32, pub hash: u32, pub val: V }
+/// `slots` keeps the order in which keys came. A removed one stays with `key` as [[NOWHERE]].
+pub struct Obj { pub slots: Vec<Slot>, pub index: Vec<u32>, pub live: u32, pub rc: u32 }
+/// A decimal number: its canonical text, and the double it stands for.
+pub struct Dec { pub text: str, pub num: f64, pub rc: u32 }
+pub struct Err { pub msg: V, pub rc: u32 }
+
+pub struct Heap {
+    pub texts: Vec<Text>
+    pub lists: Vec<List>
+    pub objs: Vec<Obj>
+    pub decs: Vec<Dec>
+    pub errs: Vec<Err>
+    pub free_texts: Vec<u32>
+    pub free_lists: Vec<u32>
+    pub free_objs: Vec<u32>
+    pub free_decs: Vec<u32>
+    pub free_errs: Vec<u32>
+    pub doomed: Vec<V>
+    pub serial: u32
+}
+
+pub fn Heap.new() -> Heap {
+    Heap { texts: [], lists: [], objs: [], decs: [], errs: [], free_texts: [], free_lists: [], free_objs: [], free_decs: [], free_errs: [], doomed: [], serial: 1 }
+}
+
+pub const NIL: V = V { kind: NULL, form: 0, off: 0, len: 0, bits: 0 }
+pub const NONE: V = V { kind: INVALID, form: 0, off: 0, len: 0, bits: 0 }
+pub const YES: V = V { kind: TRUE, form: 0, off: 0, len: 0, bits: 0 }
+pub const NO: V = V { kind: FALSE, form: 0, off: 0, len: 0, bits: 0 }
+
+@inline
+pub fn truth(b: bool) -> V { if b { YES } else { NO } }
+@inline
+pub fn num(x: f64) -> V { V { kind: NUMBER, form: COMPUTED, off: 0, len: 0, bits: x.to_bits() } }
+@inline
+pub fn num_of(n: i64) -> V { num(n.to_f64()) }
+@inline
+pub fn is_valid(v: V) -> bool { v.kind != INVALID }
+@inline
+pub fn has_msg(v: V) -> bool { v.kind == INVALID && v.form == WITH_MESSAGE }
+
+/// Whether `v` holds on to a cell.
+@inline
+priv fn counted(v: V) -> bool { v.kind >= STRING || (v.kind == NUMBER && v.form == EXACT) || (v.kind == INVALID && v.form == WITH_MESSAGE) }
+
+@inline
+pub fn Heap.keep(mut h: Heap, v: V) -> V {
+    if v.kind == ARRAY { h.lists[v.bits].rc += 1 }
+    else if v.kind == STRING { h.texts[v.bits].rc += 1 }
+    else if v.kind == OBJECT { h.objs[v.bits].rc += 1 }
+    else if counted(v) { h.keep_rare(v) }
+    v
+}
+
+@inline(never)
+pub fn Heap.keep_rare(mut h: Heap, v: V) {
+    if v.kind == NUMBER { h.decs[v.bits].rc += 1 } else { h.errs[v.bits].rc += 1 }
+}
+
+@inline
+pub fn Heap.drop(mut h: Heap, v: V) {
+    if !counted(v) { return }
+    h.let_go(v)
+}
+
+@inline(never)
+pub fn Heap.let_go(mut h: Heap, v: V) {
+    let left: u32 = 0
+    if v.kind == STRING { h.texts[v.bits].rc -= 1; left = h.texts[v.bits].rc }
+    else if v.kind == ARRAY { h.lists[v.bits].rc -= 1; left = h.lists[v.bits].rc }
+    else if v.kind == OBJECT { h.objs[v.bits].rc -= 1; left = h.objs[v.bits].rc }
+    else if v.kind == NUMBER { h.decs[v.bits].rc -= 1; left = h.decs[v.bits].rc }
+    else { h.errs[v.bits].rc -= 1; left = h.errs[v.bits].rc }
+    if left == 0 { h.remove(v) }
+}
+
+/// Frees a cell and all that only it held, without recursion: values can be nested a million deep.
+pub fn Heap.remove(mut h: Heap, v: V) {
+    let base: u64 = h.doomed.len()
+    let cur: V = v
+    loop {
+        let id: u32 = cur.bits.to_u32()
+        if cur.kind == STRING {
+            if h.texts[cur.bits].s.len() > 23 { h.texts[cur.bits].s = "" }
+            h.free_texts.push(id)
+        } else if cur.kind == ARRAY {
+            let items: Vec<V> = std.mem.take(mut h.lists[cur.bits].items)
+            for x in items { if counted(x) { h.unhold(x) } }
+            if items.len() <= 64 { items.clear(); h.lists[cur.bits].items = move items }
+            h.free_lists.push(id)
+        } else if cur.kind == OBJECT {
+            let slots: Vec<Slot> = std.mem.take(mut h.objs[cur.bits].slots)
+            for s in slots {
+                if s.key == NOWHERE { continue }
+                h.unhold(V { kind: STRING, form: 0, off: 0, len: 0, bits: s.key.to_u64() })
+                if counted(s.val) { h.unhold(s.val) }
+            }
+            if slots.len() <= 64 { slots.clear(); h.objs[cur.bits].slots = move slots }
+            h.objs[cur.bits].index.clear()
+            h.objs[cur.bits].live = 0
+            h.free_objs.push(id)
+        } else if cur.kind == NUMBER {
+            h.decs[cur.bits].text = ""
+            h.free_decs.push(id)
+        } else {
+            let m: V = h.errs[cur.bits].msg
+            h.errs[cur.bits].msg = NIL
+            if counted(m) { h.unhold(m) }
+            h.free_errs.push(id)
+        }
+        let n: u64 = h.doomed.len()
+        if n == base { return }
+        cur = h.doomed[n - 1]
+        h.doomed.truncate(n - 1)
+    }
+}
+
+/// Takes one holder away, and puts a cell that has none left where [[Heap.remove]] looks.
+@inline
+pub fn Heap.unhold(mut h: Heap, v: V) {
+    if v.kind == STRING {
+        h.texts[v.bits].rc -= 1
+        if h.texts[v.bits].rc == 0 {
+            if h.texts[v.bits].s.len() > 23 { h.texts[v.bits].s = "" }
+            h.free_texts.push(v.bits.to_u32())
+        }
+        return
+    }
+    let left: u32 = 0
+    if v.kind == ARRAY { h.lists[v.bits].rc -= 1; left = h.lists[v.bits].rc }
+    else if v.kind == OBJECT { h.objs[v.bits].rc -= 1; left = h.objs[v.bits].rc }
+    else if v.kind == NUMBER { h.decs[v.bits].rc -= 1; left = h.decs[v.bits].rc }
+    else { h.errs[v.bits].rc -= 1; left = h.errs[v.bits].rc }
+    if left == 0 { h.doomed.push(v) }
+}
+
+/// Whether nobody else holds what `v` holds.
+@inline
+pub fn Heap.alone(h: Heap, v: V) -> bool { if v.kind == ARRAY { h.lists[v.bits].rc == 1 } else if v.kind == OBJECT { h.objs[v.bits].rc == 1 } else { h.texts[v.bits].rc == 1 } }
+
+// Texts.
+
+pub fn Heap.text(mut h: Heap, move s: str) -> V {
+    let id: u64 = 0
+    let n: u64 = h.free_texts.len()
+    if n > 0 {
+        id = h.free_texts[n - 1].to_u64()
+        h.free_texts.truncate(n - 1)
+        h.texts[id].s = move s
+        h.texts[id].rc = 1
+        h.texts[id].hash = 0
+    } else {
+        id = h.texts.len()
+        h.texts.push(Text { s: move s, rc: 1, hash: 0 })
+    }
+    V { kind: STRING, form: 0, off: 0, len: 0, bits: id }
+}
+
+/// Text from bytes that may not be UTF-8: what is wrong becomes U+FFFD, in jq's way.
+pub fn Heap.text_of(mut h: Heap, raw: [u8]) -> V { h.text(utf8_of(raw)) }
+
+pub fn utf8_of(raw: [u8]) -> str {
+    match try std.text.from_utf8_slice(raw) { .Ok(s) => s.clone(), .Err(_) => mended(raw) }
+}
+
+/// How many bytes a sequence has that begins with `c`; 0 for one that can't begin any, 255 for a later byte.
+pub fn sequence_len(c: u8) -> u64 {
+    if c < 0x80 { 1 } else if c < 0xc0 { 255 } else if c < 0xc2 { 0 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else if c < 0xf5 { 4 } else { 0 }
+}
+
+/// The character at `at`, which moves behind it. [[NOWHERE]] for bytes that are none.
+pub fn next_char(d: [u8], mut at: u64) -> u32 {
+    let c: u8 = d[at]
+    if c < 0x80 { at += 1; return c.to_u32() }
+    let n: u64 = sequence_len(c)
+    if n == 0 || n == 255 { at += 1; return NOWHERE }
+    if n > d.len - at { at = d.len; return NOWHERE }
+    let cp: u32 = (c & (if n == 2 { 0x1fu8 } else if n == 3 { 0x0fu8 } else { 0x07u8 })).to_u32()
+    for i in 1..n {
+        let x: u8 = d[at + i]
+        if x & 0xc0 != 0x80 { at += i; return NOWHERE }
+        cp = (cp << 6) | (x & 0x3f).to_u32()
+    }
+    at += n
+    if (n == 2 && cp < 0x80) || (n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff { return NOWHERE }
+    cp
+}
+
+priv fn mended(raw: [u8]) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < raw.len {
+        let c: u32 = next_char(raw, mut i)
+        out.push_scalar(if c == NOWHERE { 0xfffdu32 } else { c })
+    }
+    move out
+}
+
+@inline
+pub fn Heap.str_of(h: Heap, v: V) -> view str { h.texts[v.bits].s }
+@inline
+pub fn Heap.bytes_of(h: Heap, v: V) -> [u8] { h.texts[v.bits].s }
+
+/// The text up to its first zero byte, which is where C's functions stop.
+pub fn Heap.c_bytes(h: Heap, v: V) -> [u8] {
+    let d: [u8] = h.texts[v.bits].s
+    d[0..std.bytes.find_byte(d, 0, d.len, 0)]
+}
+
+/// Puts `more` behind the text `a`, which is used up.
+pub fn Heap.push_text(mut h: Heap, a: V, more: str) -> V {
+    if a.kind == INVALID { return a }
+    if h.texts[a.bits].s.len() + more.len() >= LONGEST_TEXT { h.drop(a); return h.fail_with("String too long") }
+    if h.texts[a.bits].rc == 1 {
+        h.texts[a.bits].s.push(more)
+        h.texts[a.bits].hash = 0
+        return a
+    }
+    let was: u64 = h.texts[a.bits].s.len()
+    let s: str = std.text.with_capacity((was + more.len()) * 2)
+    s.push(h.texts[a.bits].s)
+    s.push(more)
+    h.drop(a)
+    h.text(move s)
+}
+
+pub fn Heap.join_texts(mut h: Heap, a: V, b: V) -> V {
+    if a.kind == INVALID { h.drop(b); return a }
+    if b.kind == INVALID { h.drop(a); return b }
+    // The one that is read has to be out of the way while the other grows.
+    let held: str = if a.bits == b.bits { h.texts[b.bits].s.clone() } else { std.mem.take(mut h.texts[b.bits].s) }
+    let r: V = h.push_text(a, held)
+    if a.bits != b.bits { h.texts[b.bits].s = move held }
+    h.drop(b)
+    r
+}
+
+@inline
+pub fn Heap.hash_of(mut h: Heap, id: u32) -> u32 {
+    let i: u64 = id.to_u64()
+    let x: u32 = h.texts[i].hash
+    if x != 0 { return x }
+    let y: u32 = hash_bytes(h.texts[i].s)
+    h.texts[i].hash = y
+    y
+}
+
+/// Never 0, which stands for a hash that wasn't worked out yet.
+@overflow(wrap)
+priv fn hash_bytes(s: str) -> u32 {
+    let x: u64 = std.Hash.hash(s) * 0x9e37_79b9_7f4a_7c15
+    ((x >> 32) | 1).to_u32()
+}
+
+// Messages.
+
+pub fn Heap.fail(mut h: Heap, msg: V) -> V {
+    let id: u64 = 0
+    let n: u64 = h.free_errs.len()
+    if n > 0 {
+        id = h.free_errs[n - 1].to_u64()
+        h.free_errs.truncate(n - 1)
+        h.errs[id].msg = msg
+        h.errs[id].rc = 1
+    } else {
+        id = h.errs.len()
+        h.errs.push(Err { msg, rc: 1 })
+    }
+    V { kind: INVALID, form: WITH_MESSAGE, off: 0, len: 0, bits: id }
+}
+
+pub fn Heap.fail_with(mut h: Heap, msg: str) -> V { let t: V = h.text(msg.clone()); h.fail(t) }
+pub fn Heap.fail_bytes(mut h: Heap, msg: std.bytes.Bytes) -> V { let t: V = h.text_of(msg.view_of()); h.fail(t) }
+
+/// The message of an invalid value, which is used up; `null` when there is none.
+pub fn Heap.msg_of(mut h: Heap, v: V) -> V {
+    if v.form != WITH_MESSAGE { return NIL }
+    let m: V = h.keep(h.errs[v.bits].msg)
+    h.drop(v)
+    m
+}
+
+// Arrays.
+
+pub fn Heap.array(mut h: Heap) -> V { h.array_sized(0) }
+
+pub fn Heap.array_sized(mut h: Heap, room: u64) -> V {
+    let id: u64 = 0
+    let n: u64 = h.free_lists.len()
+    if n > 0 {
+        id = h.free_lists[n - 1].to_u64()
+        h.free_lists.truncate(n - 1)
+        h.lists[id].rc = 1
+    } else {
+        id = h.lists.len()
+        h.lists.push(List { items: [], rc: 1 })
+    }
+    if room > 0 { h.lists[id].items.reserve(room) }
+    V { kind: ARRAY, form: 0, off: 0, len: 0, bits: id }
+}
+
+pub fn Heap.array_of(mut h: Heap, items: [V]) -> V {
+    let a: V = h.array_sized(items.len)
+    for x in items { a = h.append(a, x) }
+    a
+}
+
+/// The item `i` of `a`, which goes on holding it.
+@inline
+pub fn Heap.at(h: Heap, a: V, i: u64) -> V { h.lists[a.bits].items[i + a.off.to_u64()] }
+
+/// Puts `val` at `i`, counted from the end when that is negative. Uses up `a` and `val`.
+pub fn Heap.set_at(mut h: Heap, a: V, i: i64, val: V) -> V {
+    let at: i64 = if i < 0 { a.len.to_i64() + i } else { i }
+    if at < 0 { h.drop(a); h.drop(val); return h.fail_with("Out of bounds negative array index") }
+    if at > MOST_ITEMS - a.off.to_i64() { h.drop(a); h.drop(val); return h.fail_with("Array index too large") }
+    let k: u64 = at.to_u64()
+    if h.lists[a.bits].rc == 1 {
+        let pos: u64 = k + a.off.to_u64()
+        let n: u64 = h.lists[a.bits].items.len()
+        let len: u32 = if k.to_u32() >= a.len { k.to_u32() + 1 } else { a.len }
+        if pos < n {
+            let old: V = h.lists[a.bits].items[pos]
+            h.lists[a.bits].items[pos] = val
+            h.drop(old)
+        } else {
+            for _ in n..pos { h.lists[a.bits].items.push(NIL) }
+            h.lists[a.bits].items.push(val)
+        }
+        return V { len, ..a }
+    }
+    let len: u64 = std.num.max(k + 1, a.len.to_u64())
+    let b: V = h.array_sized(len * 3 / 2)
+    let from: u64 = a.off.to_u64()
+    for j in 0..a.len.to_u64() {
+        let x: V = h.lists[a.bits].items[from + j]
+        if j == k { h.lists[b.bits].items.push(val) } else { h.lists[b.bits].items.push(h.keep(x)) }
+    }
+    if k >= a.len.to_u64() {
+        for _ in a.len.to_u64()..k { h.lists[b.bits].items.push(NIL) }
+        h.lists[b.bits].items.push(val)
+    }
+    h.drop(a)
+    V { len: len.to_u32(), ..b }
+}
+
+@inline
+pub fn Heap.append(mut h: Heap, a: V, val: V) -> V {
+    let end: u64 = a.off.to_u64() + a.len.to_u64()
+    if h.lists[a.bits].rc == 1 && h.lists[a.bits].items.len() == end && end < 500_000_000 {
+        h.lists[a.bits].items.push(val)
+        return V { len: a.len + 1, ..a }
+    }
+    h.set_at(a, a.len.to_i64(), val)
+}
+
+pub fn Heap.join_arrays(mut h: Heap, a: V, b: V) -> V {
+    let r: V = a
+    for i in 0..b.len.to_u64() {
+        r = h.append(r, h.keep(h.at(b, i)))
+        if r.kind == INVALID { break }
+    }
+    h.drop(b)
+    r
+}
+
+/// The items from `start` up to `end` of `a`, which is used up. The bounds are within it.
+pub fn Heap.slice(mut h: Heap, a: V, start: u64, end: u64) -> V {
+    if start >= end { h.drop(a); return h.array() }
+    let from: u64 = a.off.to_u64() + start
+    if from < 65_536 { return V { off: from.to_u16(), len: (end - start).to_u32(), ..a } }
+    let r: V = h.array_sized(end - start)
+    for i in start..end { r = h.append(r, h.keep(h.at(a, i))) }
+    h.drop(a)
+    r
+}
+
+// Objects.
+
+pub fn Heap.object(mut h: Heap) -> V {
+    let id: u64 = 0
+    let n: u64 = h.free_objs.len()
+    if n > 0 {
+        id = h.free_objs[n - 1].to_u64()
+        h.free_objs.truncate(n - 1)
+        h.objs[id].rc = 1
+    } else {
+        id = h.objs.len()
+        h.objs.push(Obj { slots: [], index: [], live: 0, rc: 1 })
+    }
+    V { kind: OBJECT, form: 0, off: 0, len: 0, bits: id }
+}
+
+/// Up to this many slots are looked through one after the other.
+priv const FEW: u64 = 8
+
+/// Which slot of the object cell `o` holds the key, or [[NOWHERE]].
+@inline
+pub fn Heap.find_slot(h: Heap, o: u64, key: str, hash: u32) -> u32 {
+    let n: u64 = h.objs[o].slots.len()
+    if n <= FEW {
+        for i in 0..n {
+            let s: Slot = h.objs[o].slots[i]
+            if s.hash == hash && s.key != NOWHERE && h.texts[s.key.to_u64()].s == key { return i.to_u32() }
+        }
+        return NOWHERE
+    }
+    let mask: u64 = h.objs[o].index.len() - 1
+    let at: u64 = (hash >> 1).to_u64() & mask
+    loop {
+        let e: u32 = h.objs[o].index[at]
+        if e == 0 { return NOWHERE }
+        let s: Slot = h.objs[o].slots[(e - 1).to_u64()]
+        if s.hash == hash && s.key != NOWHERE && h.texts[s.key.to_u64()].s == key { return e - 1 }
+        at = (at + 1) & mask
+    }
+}
+
+pub fn Heap.build_index(mut h: Heap, o: u64) {
+    let n: u64 = h.objs[o].slots.len()
+    let cap: u64 = 32
+    while cap < n * 2 + 2 { cap *= 2 }
+    if h.objs[o].index.len() < cap { cap *= 2 }
+    let index: Vec<u32> = Vec.filled(cap, 0u32)
+    for i in 0..n {
+        let at: u64 = (h.objs[o].slots[i].hash >> 1).to_u64() & (cap - 1)
+        while index[at] != 0 { at = (at + 1) & (cap - 1) }
+        index[at] = i.to_u32() + 1
+    }
+    h.objs[o].index = move index
+}
+
+/// What `o` holds under `key`, without taking it; [[NONE]] when there is nothing.
+@inline
+pub fn Heap.look(mut h: Heap, o: V, key: V) -> V {
+    let hash: u32 = h.hash_of(key.bits.to_u32())
+    let i: u32 = h.find_slot(o.bits, h.texts[key.bits].s, hash)
+    if i == NOWHERE { NONE } else { h.objs[o.bits].slots[i.to_u64()].val }
+}
+
+pub fn Heap.look_str(h: Heap, o: V, key: str) -> V {
+    let i: u32 = h.find_slot(o.bits, key, hash_bytes(key))
+    if i == NOWHERE { NONE } else { h.objs[o.bits].slots[i.to_u64()].val }
+}
+
+/// An object nobody else holds, with the same in it.
+pub fn Heap.own_object(mut h: Heap, o: V) -> V {
+    if h.objs[o.bits].rc == 1 { return o }
+    let b: V = h.object()
+    let n: u64 = h.objs[o.bits].slots.len()
+    h.objs[b.bits].slots.reserve(n + n / 2 + 1)
+    for i in 0..n {
+        let s: Slot = h.objs[o.bits].slots[i]
+        if s.key == NOWHERE { continue }
+        h.texts[s.key.to_u64()].rc += 1
+        let val: V = h.keep(s.val)
+        h.objs[b.bits].slots.push(Slot { val, ..s })
+    }
+    h.objs[b.bits].live = h.objs[o.bits].live
+    if h.objs[b.bits].slots.len() > FEW { h.build_index(b.bits) }
+    h.drop(o)
+    b
+}
+
+/// Puts `val` under `key`. Uses up all three.
+pub fn Heap.put(mut h: Heap, o: V, key: V, val: V) -> V {
+    let b: V = h.own_object(o)
+    let id: u32 = key.bits.to_u32()
+    let hash: u32 = h.hash_of(id)
+    let i: u32 = h.find_slot(b.bits, h.texts[key.bits].s, hash)
+    if i != NOWHERE {
+        let k: u64 = i.to_u64()
+        let old: V = h.objs[b.bits].slots[k].val
+        h.objs[b.bits].slots[k].val = val
+        h.drop(old)
+        h.drop(key)
+        return b
+    }
+    let n: u64 = h.objs[b.bits].slots.len()
+    h.objs[b.bits].slots.push(Slot { key: id, hash, val })
+    h.objs[b.bits].live += 1
+    if n >= FEW {
+        let cap: u64 = h.objs[b.bits].index.len()
+        if n == FEW || (n + 1) * 2 > cap { h.build_index(b.bits) }
+        else {
+            let at: u64 = (hash >> 1).to_u64() & (cap - 1)
+            while h.objs[b.bits].index[at] != 0 { at = (at + 1) & (cap - 1) }
+            h.objs[b.bits].index[at] = n.to_u32() + 1
+        }
+    }
+    b
+}
+
+pub fn Heap.put_str(mut h: Heap, o: V, key: str, val: V) -> V { let k: V = h.text(key.clone()); h.put(o, k, val) }
+
+pub fn Heap.take_out(mut h: Heap, o: V, key: V) -> V {
+    let b: V = h.own_object(o)
+    let hash: u32 = h.hash_of(key.bits.to_u32())
+    let i: u32 = h.find_slot(b.bits, h.texts[key.bits].s, hash)
+    if i != NOWHERE {
+        let k: u64 = i.to_u64()
+        let s: Slot = h.objs[b.bits].slots[k]
+        h.objs[b.bits].slots[k] = Slot { key: NOWHERE, hash: s.hash, val: NIL }
+        h.objs[b.bits].live -= 1
+        h.drop(V { kind: STRING, form: 0, off: 0, len: 0, bits: s.key.to_u64() })
+        h.drop(s.val)
+    }
+    h.drop(key)
+    b
+}
+
+@inline
+pub fn key_of(s: Slot) -> V { V { kind: STRING, form: 0, off: 0, len: 0, bits: s.key.to_u64() } }
+
+/// The first slot from `from` on that is in use, or the number of slots.
+pub fn Heap.next_slot(h: Heap, o: V, from: u64) -> u64 {
+    let n: u64 = h.objs[o.bits].slots.len()
+    let i: u64 = from
+    while i < n && h.objs[o.bits].slots[i].key == NOWHERE { i += 1 }
+    i
+}
+
+@inline
+pub fn Heap.slots_of(h: Heap, o: V) -> u64 { h.objs[o.bits].slots.len() }
+@inline
+pub fn Heap.slot(h: Heap, o: V, i: u64) -> Slot { h.objs[o.bits].slots[i] }
+
+pub fn Heap.merge(mut h: Heap, a: V, b: V) -> V {
+    let r: V = a
+    for i in 0..h.slots_of(b) {
+        let s: Slot = h.slot(b, i)
+        if s.key == NOWHERE { continue }
+        let k: V = h.keep(key_of(s))
+        r = h.put(r, k, h.keep(s.val))
+    }
+    h.drop(b)
+    r
+}
+
+pub fn Heap.merge_deep(mut h: Heap, a: V, b: V, depth: u64) -> V {
+    if depth > DEEPEST { h.drop(a); h.drop(b); return h.fail_with("Object merge too deep") }
+    let r: V = a
+    for i in 0..h.slots_of(b) {
+        let s: Slot = h.slot(b, i)
+        if s.key == NOWHERE { continue }
+        let was: V = h.look(r, key_of(s))
+        let val: V = h.keep(s.val)
+        if was.kind == OBJECT && val.kind == OBJECT {
+            val = h.merge_deep(h.keep(was), val, depth + 1)
+            if val.kind == INVALID { h.drop(r); h.drop(b); return val }
+        }
+        let k: V = h.keep(key_of(s))
+        r = h.put(r, k, val)
+    }
+    h.drop(b)
+    r
+}
+
+/// The keys in the order of their bytes.
+pub fn Heap.sorted_keys(mut h: Heap, o: V) -> Vec<V> {
+    let ks: Vec<V> = []
+    for i in 0..h.slots_of(o) { let s: Slot = h.slot(o, i); if s.key != NOWHERE { ks.push(key_of(s)) } }
+    let texts: Vec<Text> = std.mem.take(mut h.texts)
+    ks.sort_by { a, b => std.text.cmp(texts[a.bits].s, texts[b.bits].s) }
+    h.texts = move texts
+    ks
+}
+
+// Comparing. None of these use up anything.
+
+/// Whether both are the same piece of memory, which is how jq knows that a value is still at its path.
+pub fn identical(a: V, b: V) -> bool { a.kind == b.kind && a.form == b.form && a.off == b.off && a.len == b.len && a.bits == b.bits }
+
+pub fn Heap.is_nan(h: Heap, v: V) -> bool { v.form != EXACT && std.f64.from_bits(v.bits).is_nan() }
+
+@inline
+pub fn Heap.f64_of(h: Heap, v: V) -> f64 { if v.form == EXACT { h.decs[v.bits].num } else { std.f64.from_bits(v.bits) } }
+
+pub fn Heap.cmp_numbers(h: Heap, a: V, b: V) -> i64 {
+    if a.form == EXACT && b.form != COMPUTED || a.form == READ && b.form == EXACT { return cmp_decimals(h.canonical(a), h.canonical(b)) }
+    let x: f64 = h.f64_of(a)
+    let y: f64 = h.f64_of(b)
+    if x < y { -1 } else if x == y { 0 } else { 1 }
+}
+
+pub fn Heap.canonical(h: Heap, v: V) -> str {
+    if v.form == EXACT { return h.decs[v.bits].text.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_double(mut out, std.f64.from_bits(v.bits))
+    utf8_of(out.view_of())
+}
+
+pub fn Heap.cmp_texts(h: Heap, a: V, b: V) -> i64 {
+    match std.text.cmp(h.texts[a.bits].s, h.texts[b.bits].s) { .Less => -1, .Equal => 0, .Greater => 1 }
+}
+
+/// Below, at or above 0 as `a` is less than, equal to or greater than `b`; [[INT_MIN]] when they are too deep.
+pub fn Heap.cmp(mut h: Heap, a: V, b: V, depth: u64) -> i64 {
+    if depth > DEEPEST { return INT_MIN }
+    if a.kind != b.kind { return a.kind.to_i64() - b.kind.to_i64() }
+    if a.kind == NUMBER {
+        // Behind each other these say `null` against a number, whatever the other one is.
+        if h.is_nan(a) { return -3 }
+        if h.is_nan(b) { return 3 }
+        return h.cmp_numbers(a, b)
+    }
+    if a.kind == STRING { return h.cmp_texts(a, b) }
+    if a.kind == ARRAY {
+        let n: u64 = std.num.min(a.len, b.len).to_u64()
+        for i in 0..n {
+            let r: i64 = h.cmp(h.at(a, i), h.at(b, i), depth + 1)
+            if r != 0 { return r }
+        }
+        return a.len.to_i64() - b.len.to_i64()
+    }
+    if a.kind == OBJECT {
+        let ka: Vec<V> = h.sorted_keys(a)
+        let kb: Vec<V> = h.sorted_keys(b)
+        for i in 0..std.num.min(ka.len(), kb.len()) {
+            let r: i64 = h.cmp_texts(ka[i], kb[i])
+            if r != 0 { return r }
+        }
+        if ka.len() != kb.len() { return ka.len().to_i64() - kb.len().to_i64() }
+        if depth + 1 > DEEPEST { return INT_MIN }
+        for k in ka {
+            let x: V = h.look(a, k)
+            let y: V = h.look(b, k)
+            let r: i64 = h.cmp(x, y, depth + 1)
+            if r != 0 { return r }
+        }
+    }
+    0
+}
+
+/// 1 for equal, 0 for not, -1 for too deep.
+pub fn Heap.equal(mut h: Heap, a: V, b: V, depth: u64) -> i64 {
+    if depth > DEEPEST { return -1 }
+    if a.kind != b.kind { return 0 }
+    // jq forgets here to look where in the array the two are.
+    if counted(a) && counted(b) && a.form == b.form && a.len == b.len && a.bits == b.bits { return 1 }
+    if a.kind == NUMBER { return if h.cmp_numbers(a, b) == 0 { 1 } else { 0 } }
+    if a.kind == STRING { return if h.texts[a.bits].s == h.texts[b.bits].s { 1 } else { 0 } }
+    if a.kind == ARRAY {
+        if a.len != b.len { return 0 }
+        for i in 0..a.len.to_u64() {
+            let r: i64 = h.equal(h.at(a, i), h.at(b, i), depth + 1)
+            if r <= 0 { return r }
+        }
+        return 1
+    }
+    if a.kind == OBJECT {
+        for i in 0..h.slots_of(a) {
+            let s: Slot = h.slot(a, i)
+            if s.key == NOWHERE { continue }
+            let y: V = h.look(b, key_of(s))
+            if y.kind == INVALID { return 0 }
+            let r: i64 = h.equal(s.val, y, depth + 1)
+            if r <= 0 { return r }
+        }
+        return if h.objs[a.bits].live == h.objs[b.bits].live { 1 } else { 0 }
+    }
+    1
+}
+
+/// Whether `a` contains `b`: 1, 0, or -1 for too deep.
+pub fn Heap.contains(mut h: Heap, a: V, b: V, depth: u64) -> i64 {
+    if depth > DEEPEST { return -1 }
+    if a.kind != b.kind { return 0 }
+    if a.kind == OBJECT {
+        for i in 0..h.slots_of(b) {
+            let s: Slot = h.slot(b, i)
+            if s.key == NOWHERE { continue }
+            let r: i64 = h.contains(h.look(a, key_of(s)), s.val, depth + 1)
+            if r <= 0 { return r }
+        }
+        return 1
+    }
+    if a.kind == ARRAY {
+        for i in 0..b.len.to_u64() {
+            let r: i64 = 0
+            for j in 0..a.len.to_u64() {
+                r = h.contains(h.at(a, j), h.at(b, i), depth + 1)
+                if r != 0 { break }
+            }
+            if r <= 0 { return r }
+        }
+        return 1
+    }
+    if a.kind == STRING { return if h.texts[b.bits].s.is_empty() || h.texts[a.bits].s.contains(h.texts[b.bits].s) { 1 } else { 0 } }
+    h.equal(a, b, 0)
+}
+
+pub fn kind_name(v: V) -> str {
+    match v.kind { 1u8 => "null", 2u8 | 3u8 => "boolean", 4u8 => "number", 5u8 => "string", 6u8 => "array", 7u8 => "object", _ => "<invalid>" }
+}

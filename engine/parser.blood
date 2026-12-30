@@ -1,0 +1,580 @@
+/// Reads a filter. The words follow jq's `src/lexer.l`, and the grammar runs on Bison's tables in
+/// `grammar.blood`, with what each rule builds from `src/parser.y` (both MIT).
+namespace engine
+
+// Words, by their place in [[TOKEN_NAMES]].
+priv const T_END: i64 = 0
+priv const T_ERROR: i64 = 1
+priv const T_INVALID: i64 = 3
+priv const T_IDENT: i64 = 4
+priv const T_FIELD: i64 = 5
+priv const T_BINDING: i64 = 6
+priv const T_LITERAL: i64 = 7
+priv const T_FORMAT: i64 = 8
+priv const T_LOC: i64 = 32
+priv const T_QQ_START: i64 = 42
+priv const T_QQ_TEXT: i64 = 43
+priv const T_QQ_OPEN: i64 = 44
+priv const T_QQ_CLOSE: i64 = 45
+priv const T_QQ_END: i64 = 46
+priv const NO_TOKEN: i64 = -2
+
+priv const KEYWORDS: [(str, i64); 18] = [("as", 14), ("import", 17), ("include", 18), ("module", 16), ("def", 15), ("if", 19), ("then", 20), ("else", 21),
+    ("elif", 22), ("and", 26), ("or", 27), ("end", 25), ("reduce", 23), ("foreach", 24), ("try", 28), ("catch", 29), ("label", 30), ("break", 31)]
+
+priv const SYMBOLS: [(str, i64); 36] = [("//=", 38), ("?//", 41), ("!=", 12), ("==", 11), ("//", 13), ("|=", 33), ("+=", 34), ("-=", 35), ("*=", 36), ("/=", 37),
+    ("%=", 10), ("<=", 39), (">=", 40), ("..", 9), (".", 64), ("?", 59), ("=", 50), (";", 60), (",", 49), (":", 63), ("|", 48), ("+", 53), ("-", 54), ("*", 55), ("/", 56), ("%", 57),
+    ("$$", 69), ("<", 51), (">", 52), ("(", 61), ("[", 65), ("{", 67), (")", 62), ("]", 66), ("}", 68), ("", 0)]
+
+/// What a word or a rule stands for: a piece of program, a value, or a name.
+@derive(Copy)
+priv struct Sem { b: Block = NOTHING, v: V = NIL }
+
+priv struct Parser {
+    source: u32
+    at: u64 = 0
+    /// Brackets that are open: `(`, `[`, `{`, `"` for a string, and `i` for `\(`.
+    open: Vec<u8>
+    val: Sem = Sem {}
+    place: Place = Place { start: 0, end: 0 }
+    errors: u64 = 0
+    answer: Block = NOTHING
+}
+
+priv fn word_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn word_part(c: u8) -> bool { word_start(c) || is_digit(c) }
+
+/// Where a name ends that begins at `from`, with `::` between its parts, or `from` when there is none.
+priv fn name_end(d: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    if i >= d.len || !word_start(d[i]) { return from }
+    loop {
+        while i < d.len && word_part(d[i]) { i += 1 }
+        if i + 2 < d.len && d[i] == ':' && d[i + 1] == ':' && word_start(d[i + 2]) { i += 2; continue }
+        return i
+    }
+}
+
+priv fn number_end(d: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < d.len && is_digit(d[i]) { i += 1 }
+    if i < d.len && d[i] == '.' {
+        if i == from && !(i + 1 < d.len && is_digit(d[i + 1])) { return from }
+        i += 1
+        while i < d.len && is_digit(d[i]) { i += 1 }
+    } else if i == from { return from }
+    if i < d.len && (d[i] == 'e' || d[i] == 'E') {
+        let k: u64 = i + 1
+        if k < d.len && (d[k] == '+' || d[k] == '-') { k += 1 }
+        if k < d.len && is_digit(d[k]) {
+            while k < d.len && is_digit(d[k]) { k += 1 }
+            i = k
+        }
+    }
+    i
+}
+
+/// The next word. Its place is in `p.place`, and what it stands for in `p.val`.
+priv fn next_word(mut p: Parser, c: Code, mut h: Heap) -> i64 {
+    let d: [u8] = c.sources[p.source.to_u64()].code
+    loop {
+        if p.at >= d.len { return T_END }
+        let from: u64 = p.at
+        let state: u8 = if p.open.len() > 0 { p.open[p.open.len() - 1] } else { 0u8 }
+        let to: u64 = from + 1
+        let kind: i64 = T_INVALID
+        let c0: u8 = d[from]
+        let c1: u8 = if from + 1 < d.len { d[from + 1] } else { 0u8 }
+        let quiet: bool = false
+        if state == '"' {
+            if c0 == '"' { p.open.truncate(p.open.len() - 1); kind = T_QQ_END }
+            else if c0 == '\\' {
+                if c1 == '(' && from + 1 < d.len { p.open.push('i'); kind = T_QQ_OPEN; to = from + 2 }
+                else if from + 1 < d.len {
+                    to = from
+                    while to + 1 < d.len && d[to] == '\\' && d[to + 1] != '(' {
+                        let u: bool = d[to + 1] == 'u'
+                        to += 2
+                        if u { let k: u64 = 0; while k < 4 && to < d.len && (is_digit(d[to]) || (word_start(d[to]) && d[to] != '_')) { to += 1; k += 1 } }
+                    }
+                    let quoted: std.bytes.Bytes = std.bytes.Bytes.new()
+                    quoted.push_byte('"'); quoted.push_bytes(d[from..to]); quoted.push_byte('"')
+                    p.val = Sem { v: h.parse_text(utf8_of(quoted.view_of())) }
+                    kind = T_QQ_TEXT
+                }
+            } else {
+                to = std.bytes.find_byte2(d, from, d.len, '"', '\\')
+                p.val = Sem { v: h.text_of(d[from..to]) }
+                kind = T_QQ_TEXT
+            }
+        } else if c0 == ' ' || c0 == '\n' || c0 == '\t' {
+            while to < d.len && (d[to] == ' ' || d[to] == '\n' || d[to] == '\t') { to += 1 }
+            quiet = true
+        } else if c0 == '#' { to = std.bytes.find_byte(d, from, d.len, '\n'); quiet = true }
+        else if word_start(c0) {
+            to = name_end(d, from)
+            kind = T_IDENT
+            for (w, k) in KEYWORDS { if std.bytes.eq(d[from..to], w) { kind = k; break } }
+            if kind == T_IDENT { p.val = Sem { v: h.text_of(d[from..to]) } }
+        } else if c0 == '.' && word_start(c1) {
+            while to < d.len && word_part(d[to]) { to += 1 }
+            p.val = Sem { v: h.text_of(d[from + 1..to]) }
+            kind = T_FIELD
+        } else if is_digit(c0) || (c0 == '.' && is_digit(c1)) {
+            to = number_end(d, from)
+            p.val = Sem { v: h.number(d[from..to]) }
+            kind = T_LITERAL
+        } else if c0 == '$' && word_start(c1) {
+            to = name_end(d, from + 1)
+            if std.bytes.eq(d[from + 1..to], "__loc__") { kind = T_LOC } else { p.val = Sem { v: h.text_of(d[from + 1..to]) }; kind = T_BINDING }
+        } else if c0 == '@' && word_part(c1) {
+            while to < d.len && word_part(d[to]) { to += 1 }
+            p.val = Sem { v: h.text_of(d[from + 1..to]) }
+            kind = T_FORMAT
+        } else if c0 == '"' { p.open.push('"'); kind = T_QQ_START }
+        else {
+            for (w, k) in SYMBOLS { if w.len() > 0 && std.bytes.starts_with(d[from..d.len], w) { kind = k; to = from + w.len(); break } }
+            if c0 == '(' || c0 == '[' || c0 == '{' { p.open.push(c0) }
+            else if c0 == ')' || c0 == ']' || c0 == '}' {
+                let fits: bool = (c0 == ')' && (state == '(' || state == 'i')) || (c0 == ']' && state == '[') || (c0 == '}' && state == '{')
+                if fits { p.open.truncate(p.open.len() - 1); if state == 'i' { kind = T_QQ_CLOSE } } else { kind = T_INVALID }
+            }
+        }
+        p.place = Place { start: from.to_i64(), end: to.to_i64() }
+        p.at = to
+        if !quiet { return kind }
+    }
+}
+
+priv fn complain(mut p: Parser, mut c: Code, place: Place, msg: [u8]) {
+    p.errors += 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("jq: error: ")
+    out.push_bytes(msg)
+    if std.bytes.find(msg, 0, msg.len, "unexpected") < msg.len { out.push_str(" (Unix shell quoting issues?)") }
+    c.locate(p.source, place, out.view_of())
+}
+
+/// The next word, with a mistake inside a string reported.
+priv fn read_word(mut p: Parser, mut c: Code, mut h: Heap) -> i64 {
+    let k: i64 = next_word(mut p, c, mut h)
+    if (k == T_LITERAL || k == T_QQ_TEXT) && p.val.v.kind == INVALID {
+        let m: V = h.msg_of(p.val.v)
+        let msg: Vec<u8> = if m.kind == STRING { h.bytes_of(m).to_vec() } else { std.bytes.of_str("Invalid literal") }
+        complain(mut p, mut c, p.place, msg)
+        p.val = Sem {}
+    }
+    k
+}
+
+priv fn unexpected(state: i64, token: i64) -> str {
+    let msg: str = "syntax error, unexpected ${TOKEN_NAMES[token.to_u64()]}"
+    let n: i64 = PACT[state.to_u64()].to_i64()
+    let found: Vec<i64> = []
+    if n != NO_ACTION {
+        let x: i64 = if n < 0 { -n } else { 0 }
+        let end: i64 = std.num.min(LAST - n + 1, 70)
+        while x < end {
+            if CHECK[(x + n).to_u64()].to_i64() == x && x != T_ERROR && TABLE[(x + n).to_u64()].to_i64() != NO_ENTRY {
+                if found.len() == 4 { found.clear(); break }
+                found.push(x)
+            }
+            x += 1
+        }
+    }
+    for i in 0..found.len() {
+        msg.push(if i == 0 { ", expecting " } else { " or " })
+        msg.push(TOKEN_NAMES[found[i].to_u64()])
+    }
+    move msg
+}
+
+/// Reads source number `source`. Answers how many mistakes there are, which `c.said` tells about.
+pub fn parse(mut c: Code, mut h: Heap, source: u32, mut answer: Block) -> u64 {
+    let p: Parser = Parser { source, open: [] }
+    run_grammar(mut p, mut c, mut h)
+    answer = if p.errors > 0 { NOTHING } else { p.answer }
+    p.errors
+}
+
+priv fn run_grammar(mut p: Parser, mut c: Code, mut h: Heap) {
+    let states: Vec<i64> = [0]
+    let sems: Vec<Sem> = [Sem {}]
+    let places: Vec<Place> = [Place { start: 1, end: 1 }]
+    let state: i64 = 0
+    let token: i64 = NO_TOKEN
+    let recovering: i64 = 0
+    loop {
+        if states.len() >= 10_000 { complain(mut p, mut c, p.place, "memory exhausted"); return }
+        if state == FINAL { return }
+        let rule: i64 = 0
+        let n: i64 = PACT[state.to_u64()].to_i64()
+        let wrong: bool = false
+        if n == NO_ACTION { rule = DEFACT[state.to_u64()].to_i64(); wrong = rule == 0 } else {
+            if token == NO_TOKEN { token = read_word(mut p, mut c, mut h) }
+            let k: i64 = n + token
+            if k < 0 || k > LAST || CHECK[k.to_u64()].to_i64() != token { rule = DEFACT[state.to_u64()].to_i64(); wrong = rule == 0 } else {
+                let to: i64 = TABLE[k.to_u64()].to_i64()
+                if to > 0 {
+                    if recovering > 0 { recovering -= 1 }
+                    state = to
+                    states.push(state); sems.push(p.val); places.push(p.place)
+                    token = NO_TOKEN
+                    continue
+                }
+                if to == NO_ENTRY { wrong = true } else { rule = -to }
+            }
+        }
+        if !wrong {
+            let size: u64 = SIZES[rule.to_u64()].to_u64()
+            let base: u64 = sems.len() - size
+            let place: Place = if size > 0 { Place { start: places[base].start, end: places[sems.len() - 1].end } } else { Place { start: places[base - 1].end, end: places[base - 1].end } }
+            let r: Sem = build(mut p, mut c, mut h, rule, sems, places, base, place)
+            states.truncate(base); sems.truncate(base); places.truncate(base)
+            sems.push(r); places.push(place)
+            let lhs: i64 = LEFT[rule.to_u64()].to_i64() - 70
+            let below: i64 = states[base - 1]
+            let k: i64 = PGOTO[lhs.to_u64()].to_i64() + below
+            state = if k >= 0 && k <= LAST && CHECK[k.to_u64()].to_i64() == below { TABLE[k.to_u64()].to_i64() } else { DEFGOTO[lhs.to_u64()].to_i64() }
+            states.push(state)
+            continue
+        }
+        if recovering == 0 {
+            if token == NO_TOKEN { complain(mut p, mut c, p.place, "syntax error") } else { complain(mut p, mut c, p.place, unexpected(state, token)) }
+        }
+        let from: Place = p.place
+        if recovering == 3 {
+            if token == T_END { return }
+            token = NO_TOKEN
+        }
+        recovering = 3
+        loop {
+            let m: i64 = PACT[state.to_u64()].to_i64()
+            if m != NO_ACTION {
+                let k: i64 = m + T_ERROR
+                if k >= 0 && k <= LAST && CHECK[k.to_u64()].to_i64() == T_ERROR && TABLE[k.to_u64()] > 0 { state = TABLE[k.to_u64()].to_i64(); break }
+            }
+            if states.len() == 1 { return }
+            from = places[places.len() - 1]
+            states.truncate(states.len() - 1); sems.truncate(sems.len() - 1); places.truncate(places.len() - 1)
+            state = states[states.len() - 1]
+        }
+        states.push(state); sems.push(p.val); places.push(Place { start: from.start, end: p.place.end })
+    }
+}
+
+priv const PLUS: u8 = 0
+priv const MINUS: u8 = 1
+priv const TIMES: u8 = 2
+priv const DIVIDE: u8 = 3
+priv const MODULO: u8 = 4
+priv const SAME: u8 = 5
+priv const OTHER: u8 = 6
+priv const LESS: u8 = 7
+priv const MORE: u8 = 8
+priv const LESSEQ: u8 = 9
+priv const MOREEQ: u8 = 10
+priv const BINARY: [str; 11] = ["_plus", "_minus", "_multiply", "_divide", "_mod", "_equal", "_notequal", "_less", "_greater", "_lesseq", "_greatereq"]
+
+priv fn binop(mut c: Code, mut h: Heap, a: Block, b: Block, op: u8) -> Block {
+    if c.is_const(a) && c.is_const(b) {
+        let x: V = h.keep(c.const_of(a))
+        let y: V = h.keep(c.const_of(b))
+        let r: V = h.binary(op, x, y)
+        if r.kind != INVALID { return c.constant(r) }
+        return c.add(Inst { op: ERRORK, constant: h.msg_of(r) })
+    }
+    c.call_two(BINARY[op.to_u64()], a, b)
+}
+
+priv fn format(mut c: Code, a: Block, fmt: V) -> Block {
+    let k: Block = c.constant(fmt)
+    let l: Block = c.lambda(k)
+    let f: Block = c.call_str("format", l)
+    c.join(a, f)
+}
+
+priv fn index(mut c: Code, obj: Block, key: Block, op: u8) -> Block {
+    let k: Block = c.subexp(key)
+    let i: Block = c.simple(op)
+    c.all([k, obj, i])
+}
+
+priv fn field(mut c: Code, obj: Block, name: V, op: u8) -> Block { let k: Block = c.constant(name); index(mut c, obj, k, op) }
+
+priv fn slice(mut c: Code, mut h: Heap, obj: Block, from: Block, to: Block, op: u8) -> Block {
+    let o: Block = c.constant(h.object())
+    let parts: Vec<Block> = [c.subexp(o)]
+    for (name, bound) in [("start", from), ("end", to)] {
+        let n: Block = c.constant(h.text(name.clone()))
+        parts.push(c.subexp(n))
+        parts.push(c.subexp(bound))
+        parts.push(c.simple(INSERT))
+    }
+    parts.push(obj)
+    parts.push(c.simple(op))
+    c.all(parts)
+}
+
+priv fn update(mut c: Code, mut h: Heap, obj: Block, val: Block, op: u8) -> Block {
+    let tmp: Block = c.fresh_store("tmp")
+    let load: Block = c.load_of(tmp)
+    let change: Block = if op == 255 { c.alternative(NOTHING, load) } else { binop(mut c, mut h, NOTHING, load, op) }
+    let modify: Block = c.call_two("_modify", obj, change)
+    let dup: Block = c.simple(DUP)
+    c.all([dup, val, tmp, modify])
+}
+
+priv fn negate(mut c: Code, a: Block) -> Block { let n: Block = c.call_str("_negate", NOTHING); c.join(a, n) }
+
+priv fn dictpair(mut c: Code, k: Block, v: Block) -> Block {
+    let a: Block = c.subexp(k)
+    let b: Block = c.subexp(v)
+    let i: Block = c.simple(INSERT)
+    c.all([a, b, i])
+}
+
+/// Says when a key is a constant that isn't text.
+priv fn check_key(mut p: Parser, mut c: Code, mut h: Heap, k: Block, place: Place) {
+    if !c.is_const(k) { return }
+    let v: V = c.const_of(k)
+    if v.kind == STRING { return }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("Cannot use ${kind_name(v)} (")
+    h.push_short(mut out, v, 15)
+    out.push_str(") as object key")
+    complain(mut p, mut c, place, utf8_of(out.view_of()))
+}
+
+/// Whether `b` is a constant object, as what is said about a module has to be.
+priv fn metadata(mut p: Parser, mut c: Code, b: Block, place: Place) -> bool {
+    if !c.is_const(b) { complain(mut p, mut c, place, "Module metadata must be constant"); return false }
+    if c.const_of(b).kind != OBJECT { complain(mut p, mut c, place, "Module metadata must be an object"); return false }
+    true
+}
+
+pub fn import_of(mut c: Code, mut h: Heap, path: V, alias: V, is_data: bool) -> Block {
+    let m: V = h.object()
+    if alias.kind != INVALID { m = h.put_str(m, "as", alias) }
+    m = h.put_str(m, "is_data", truth(is_data))
+    m = h.put_str(m, "relpath", path)
+    c.add(Inst { op: DEPS, constant: m })
+}
+
+pub fn import_with(mut c: Code, mut h: Heap, import: Block, meta: V) -> Block {
+    let k: u64 = import.first.to_u64()
+    c.insts[k].constant = h.merge(meta, c.insts[k].constant)
+    import
+}
+
+priv fn name_of(mut c: Code, h: Heap, v: V) -> u32 { let s: str = h.str_of(v).to_owned(); c.name(s) }
+priv fn label_name(mut c: Code, h: Heap, v: V) -> u32 { c.name("*label-${h.str_of(v)}") }
+
+priv fn loc_object(c: Code, mut h: Heap, source: u32, place: Place) -> V {
+    let d: [u8] = c.sources[source.to_u64()].code
+    let line: u64 = std.bytes.count_byte(d[0..place.start.to_u64()], '\n') + 1
+    let o: V = h.object()
+    o = h.put_str(o, "file", h.text(c.sources[source.to_u64()].name.clone()))
+    h.put_str(o, "line", num(line.to_f64()))
+}
+
+priv fn plain(b: Block) -> Sem { Sem { b } }
+
+/// What rule number `rule` makes of its parts, which begin at `base`.
+priv fn build(mut p: Parser, mut c: Code, mut h: Heap, rule: i64, sems: [Sem], places: [Place], base: u64, place: Place) -> Sem {
+    let size: u64 = SIZES[rule.to_u64()].to_u64()
+    let s1: Sem = if size > 0 { sems[base] } else { Sem {} }
+    let s2: Sem = if size > 1 { sems[base + 1] } else { Sem {} }
+    let s3: Sem = if size > 2 { sems[base + 2] } else { Sem {} }
+    let s4: Sem = if size > 3 { sems[base + 3] } else { Sem {} }
+    let s5: Sem = if size > 4 { sems[base + 4] } else { Sem {} }
+    let at: u32 = p.source
+    match rule {
+        2i64 => { let top: Block = c.simple(TOP); p.answer = c.all([s1.b, s2.b, top, s3.b]); s1 },
+        3i64 => { p.answer = c.all([s1.b, s2.b, s3.b]); s1 },
+        5i64 => if metadata(mut p, mut c, s2.b, place) { plain(c.add(Inst { op: MODULEMETA, constant: c.const_of(s2.b) })) } else { Sem {} },
+        7i64 | 9i64 => plain(c.join(s1.b, s2.b)),
+        10i64 => plain(c.bind_referenced(s1.b, s2.b)),
+        11i64 => plain(c.destructure(s1.b, s3.b, s5.b)),
+        12i64 => plain(c.reduce(s2.b, s4.b, sems[base + 5].b, sems[base + 7].b)),
+        13i64 => plain(c.foreach(s2.b, s4.b, sems[base + 5].b, sems[base + 7].b, sems[base + 9].b)),
+        14i64 => plain(c.foreach(s2.b, s4.b, sems[base + 5].b, sems[base + 7].b, NOTHING)),
+        15i64 | 66i64 => plain(c.cond(s2.b, s4.b, s5.b)),
+        16i64 => { complain(mut p, mut c, place, "Possibly unterminated 'if' statement"); s2 },
+        17i64 => plain(c.try_of(s2.b, s4.b)),
+        18i64 => { let k: Block = c.simple(BACKTRACK); plain(c.try_of(s2.b, k)) },
+        19i64 => { complain(mut p, mut c, place, "Possibly unterminated 'try' statement"); s2 },
+        20i64 => {
+            let n: u32 = label_name(mut c, h, s2.v)
+            let l: Block = c.label(n, s4.b)
+            plain(c.located(place, at, l))
+        },
+        21i64 => { let k: Block = c.simple(BACKTRACK); plain(c.try_of(s1.b, k)) },
+        22i64 => plain(c.call_two("_assign", s1.b, s3.b)),
+        23i64 => plain(c.or(s1.b, s3.b)),
+        24i64 => plain(c.and(s1.b, s3.b)),
+        25i64 => plain(c.alternative(s1.b, s3.b)),
+        26i64 => plain(update(mut c, mut h, s1.b, s3.b, 255)),
+        27i64 => plain(c.call_two("_modify", s1.b, s3.b)),
+        28i64 | 69i64 => plain(c.join(s1.b, s3.b)),
+        29i64 => plain(c.both(s1.b, s3.b)),
+        30i64 => plain(binop(mut c, mut h, s1.b, s3.b, PLUS)),
+        31i64 => plain(update(mut c, mut h, s1.b, s3.b, PLUS)),
+        32i64 | 70i64 => plain(negate(mut c, s2.b)),
+        33i64 => plain(binop(mut c, mut h, s1.b, s3.b, MINUS)),
+        34i64 => plain(update(mut c, mut h, s1.b, s3.b, MINUS)),
+        35i64 => plain(binop(mut c, mut h, s1.b, s3.b, TIMES)),
+        36i64 => plain(update(mut c, mut h, s1.b, s3.b, TIMES)),
+        37i64 => plain(binop(mut c, mut h, s1.b, s3.b, DIVIDE)),
+        38i64 => plain(binop(mut c, mut h, s1.b, s3.b, MODULO)),
+        39i64 => plain(update(mut c, mut h, s1.b, s3.b, DIVIDE)),
+        40i64 => plain(update(mut c, mut h, s1.b, s3.b, MODULO)),
+        41i64 => plain(binop(mut c, mut h, s1.b, s3.b, SAME)),
+        42i64 => plain(binop(mut c, mut h, s1.b, s3.b, OTHER)),
+        43i64 => plain(binop(mut c, mut h, s1.b, s3.b, LESS)),
+        44i64 => plain(binop(mut c, mut h, s1.b, s3.b, MORE)),
+        45i64 => plain(binop(mut c, mut h, s1.b, s3.b, LESSEQ)),
+        46i64 => plain(binop(mut c, mut h, s1.b, s3.b, MOREEQ)),
+        49i64 => if metadata(mut p, mut c, s2.b, place) { let m: V = h.keep(c.const_of(s2.b)); plain(import_with(mut c, mut h, s1.b, m)) } else { Sem {} },
+        50i64 => plain(import_of(mut c, mut h, c.const_of(s2.b), s4.v, true)),
+        51i64 => plain(import_of(mut c, mut h, c.const_of(s2.b), s4.v, false)),
+        52i64 => plain(import_of(mut c, mut h, c.const_of(s2.b), NONE, false)),
+        53i64 => if c.is_const(s1.b) { s1 } else { complain(mut p, mut c, place, "Import path must be constant"); plain(c.constant(h.text(""))) },
+        54i64 => { let n: u32 = name_of(mut c, h, s2.v); plain(c.function(n, NOTHING, s4.b)) },
+        55i64 => { let n: u32 = name_of(mut c, h, s2.v); plain(c.function(n, s4.b, sems[base + 6].b)) },
+        57i64 | 117i64 | 129i64 | 157i64 => plain(c.join(s1.b, s3.b)),
+        58i64 => { let n: u32 = name_of(mut c, h, s1.v); plain(c.unbound(CLOSURE_PARAM_REGULAR, n)) },
+        59i64 => { let n: u32 = name_of(mut c, h, s1.v); plain(c.unbound(CLOSURE_PARAM, n)) },
+        61i64 => Sem { v: h.text("text") },
+        62i64 | 67i64 | 103i64 => s2,
+        63i64 => plain(c.constant(h.text(""))),
+        64i64 => { let k: Block = c.constant(s2.v); plain(binop(mut c, mut h, s1.b, k, PLUS)) },
+        65i64 => {
+            // The format stands right below the parts of this rule.
+            let f: Block = format(mut c, s3.b, h.keep(sems[base - 1].v))
+            plain(binop(mut c, mut h, s1.b, f, PLUS))
+        },
+        73i64 => plain(c.call_str("recurse", NOTHING)),
+        74i64 => {
+            let n: u32 = label_name(mut c, h, s2.v)
+            let load: Block = c.unbound(LOADV, n)
+            let e: Block = c.call_str("error", NOTHING)
+            let b: Block = c.join(load, e)
+            plain(c.located(place, at, b))
+        },
+        75i64 => { complain(mut p, mut c, place, "break requires a label to break to"); Sem {} },
+        76i64 => plain(field(mut c, s1.b, s2.v, INDEX_OPT)),
+        77i64 => plain(field(mut c, NOTHING, s1.v, INDEX_OPT)),
+        78i64 => plain(index(mut c, s1.b, s3.b, INDEX_OPT)),
+        79i64 => plain(index(mut c, NOTHING, s2.b, INDEX_OPT)),
+        80i64 => plain(field(mut c, s1.b, s2.v, INDEX)),
+        81i64 => plain(field(mut c, NOTHING, s1.v, INDEX)),
+        82i64 => plain(index(mut c, s1.b, s3.b, INDEX)),
+        83i64 => plain(index(mut c, NOTHING, s2.b, INDEX)),
+        84i64 | 85i64 => { complain(mut p, mut c, place, "try .[\"field\"] instead of .field for unusually named fields"); Sem {} },
+        86i64 => plain(index(mut c, s1.b, s3.b, INDEX_OPT)),
+        87i64 => plain(index(mut c, s1.b, s3.b, INDEX)),
+        88i64 => plain(index(mut c, s1.b, s4.b, INDEX_OPT)),
+        89i64 => plain(index(mut c, s1.b, s4.b, INDEX)),
+        90i64 | 92i64 => { let e: Block = c.simple(EACH_OPT); plain(c.join(s1.b, e)) },
+        91i64 | 93i64 => { let e: Block = c.simple(EACH); plain(c.join(s1.b, e)) },
+        94i64 => plain(slice(mut c, mut h, s1.b, s3.b, s5.b, INDEX_OPT)),
+        95i64 => { let k: Block = c.constant(NIL); plain(slice(mut c, mut h, s1.b, s3.b, k, INDEX_OPT)) },
+        96i64 => { let k: Block = c.constant(NIL); plain(slice(mut c, mut h, s1.b, k, s4.b, INDEX_OPT)) },
+        97i64 => plain(slice(mut c, mut h, s1.b, s3.b, s5.b, INDEX)),
+        98i64 => { let k: Block = c.constant(NIL); plain(slice(mut c, mut h, s1.b, s3.b, k, INDEX)) },
+        99i64 => { let k: Block = c.constant(NIL); plain(slice(mut c, mut h, s1.b, k, s4.b, INDEX)) },
+        100i64 => plain(c.constant(s1.v)),
+        102i64 => plain(format(mut c, NOTHING, s1.v)),
+        104i64 => plain(c.collect(mut h, s2.b)),
+        105i64 => plain(c.constant(h.array())),
+        106i64 => {
+            let o: Block = c.const_object(mut h, s2.b)
+            if o.first != 0 { return plain(o) }
+            let e: Block = c.constant(h.object())
+            let sub: Block = c.subexp(e)
+            let pop: Block = c.simple(POP)
+            plain(c.all([sub, s2.b, pop]))
+        },
+        107i64 => { let n: u32 = name_of(mut c, h, s4.v); let b: Block = c.unbound(LOADVN, n); plain(c.located(place, at, b)) },
+        108i64 => { let n: u32 = name_of(mut c, h, s1.v); let b: Block = c.unbound(LOADV, n); plain(c.located(place, at, b)) },
+        109i64 => plain(c.constant(loc_object(c, mut h, at, place))),
+        110i64 => {
+            let s: str = h.str_of(s1.v).to_owned()
+            if s == "false" { return plain(c.constant(NO)) }
+            if s == "true" { return plain(c.constant(YES)) }
+            if s == "null" { return plain(c.constant(NIL)) }
+            let b: Block = c.call_str(s, NOTHING)
+            plain(c.located(place, at, b))
+        },
+        111i64 => { let n: u32 = name_of(mut c, h, s1.v); let b: Block = c.call(n, s3.b); plain(c.located(places[base], at, b)) },
+        114i64 => s1,
+        112i64 | 113i64 | 115i64 | 4i64 | 6i64 | 8i64 | 68i64 | 72i64 | 155i64 => Sem {},
+        118i64 => plain(c.lambda(s1.b)),
+        119i64 => { let d: Block = c.destructure_alt(s3.b); plain(c.join(s1.b, d)) },
+        120i64 => plain(c.destructure_alt(s1.b)),
+        121i64 => plain(c.join(s1.b, s3.b)),
+        123i64 => { let n: u32 = name_of(mut c, h, s1.v); plain(c.unbound(STOREV, n)) },
+        124i64 | 125i64 => { let k: Block = c.simple(POP); plain(c.join(s2.b, k)) },
+        126i64 => plain(c.array_matcher(NOTHING, s1.b)),
+        127i64 => plain(c.array_matcher(s1.b, s3.b)),
+        130i64 => {
+            let n: u32 = name_of(mut c, h, s1.v)
+            let k: Block = c.constant(s1.v)
+            let store: Block = c.unbound(STOREV, n)
+            plain(c.object_matcher(k, store))
+        },
+        131i64 => {
+            let n: u32 = name_of(mut c, h, s1.v)
+            let k: Block = c.constant(s1.v)
+            let dup: Block = c.simple(DUP)
+            let store: Block = c.unbound(STOREV, n)
+            let b: Block = c.all([dup, store, s3.b])
+            plain(c.object_matcher(k, b))
+        },
+        132i64 | 133i64 => { let k: Block = c.constant(s1.v); plain(c.object_matcher(k, s3.b)) },
+        134i64 => plain(c.object_matcher(s1.b, s3.b)),
+        135i64 => { check_key(mut p, mut c, mut h, s2.b, place); plain(c.object_matcher(s2.b, s5.b)) },
+        136i64 | 169i64 => { complain(mut p, mut c, place, "May need parentheses around object key expression"); s3 },
+        n if n >= 137 && n <= 154 => Sem { v: h.text(KEYWORD_NAMES[(rule - 137).to_u64()].clone()) },
+        158i64 => s3,
+        159i64 | 160i64 => { let k: Block = c.constant(s1.v); plain(dictpair(mut c, k, s3.b)) },
+        161i64 => plain(dictpair(mut c, s1.b, s3.b)),
+        162i64 => {
+            let pop: Block = c.simple(POP)
+            let d1: Block = c.simple(DUP2)
+            let d2: Block = c.simple(DUP2)
+            let i: Block = c.simple(INDEX)
+            let b: Block = c.all([pop, d1, d2, i])
+            plain(dictpair(mut c, s1.b, b))
+        },
+        163i64 => {
+            let n: u32 = name_of(mut c, h, s1.v)
+            let load: Block = c.unbound(LOADV, n)
+            let k: Block = c.located(place, at, load)
+            plain(dictpair(mut c, k, s3.b))
+        },
+        164i64 => {
+            let n: u32 = name_of(mut c, h, s1.v)
+            let k: Block = c.constant(s1.v)
+            let load: Block = c.unbound(LOADV, n)
+            let v: Block = c.located(place, at, load)
+            plain(dictpair(mut c, k, v))
+        },
+        165i64 | 167i64 => {
+            let k: Block = c.constant(s1.v)
+            let v: Block = field(mut c, NOTHING, s1.v, INDEX)
+            plain(dictpair(mut c, k, v))
+        },
+        166i64 => {
+            let k: Block = c.constant(h.text("__loc__"))
+            let v: Block = c.constant(loc_object(c, mut h, at, place))
+            plain(dictpair(mut c, k, v))
+        },
+        168i64 => { check_key(mut p, mut c, mut h, s2.b, place); plain(dictpair(mut c, s2.b, s5.b)) },
+        // A rule with one part, or whose first part is what counts.
+        _ => s1,
+    }
+}
+
+priv const KEYWORD_NAMES: [str; 18] = ["as", "def", "module", "import", "include", "if", "then", "else", "elif", "reduce", "foreach", "end", "and", "or", "try", "catch", "label", "break"]

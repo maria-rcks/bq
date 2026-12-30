@@ -1,0 +1,346 @@
+/// The command line of jq 1.7.1, after its `src/main.c` (MIT). Its options are looked for one after the other in
+/// every argument that begins with a `-`, which is why `-nr` works, `-rr` doesn't, and `-e1` is unknown.
+namespace engine
+
+/// What Debian's jq 1.7.1 says about itself.
+pub const VERSION: str = "1.7"
+pub const CONFIGURATION: str = "--build=x86_64-linux-gnu --prefix=/usr '--includedir=$${prefix}/include' '--mandir=$${prefix}/share/man' '--infodir=$${prefix}/share/info' --sysconfdir=/etc --localstatedir=/var --disable-option-checking --disable-silent-rules '--libdir=$${prefix}/lib/x86_64-linux-gnu' --runstatedir=/run --disable-maintainer-mode --disable-dependency-tracking --disable-static build_alias=x86_64-linux-gnu 'CFLAGS=-g -O2 -Werror=implicit-function-declaration -ffile-prefix-map=/build/reproducible-path/jq-1.7.1=. -fstack-protector-strong -fstack-clash-protection -Wformat -Werror=format-security -fcf-protection' 'LDFLAGS=-Wl,-z,relro -Wl,-z,now' 'CPPFLAGS=-Wdate-time -D_FORTIFY_SOURCE=2'"
+
+priv fn usage(name: str, full: bool) -> str {
+    let s: str = "jq - commandline JSON processor [version ${VERSION}]\n\nUsage:\t$name [options] <jq filter> [file...]\n\t$name [options] --args <jq filter> [strings...]\n\t$name [options] --jsonargs <jq filter> [JSON_TEXTS...]\n\njq is a tool for processing JSON inputs, applying the given filter to\nits JSON text inputs and producing the filter's results as JSON on\nstandard output.\n\nThe simplest filter is ., which copies jq's input to its output\nunmodified except for formatting. For more advanced filters see\nthe jq(1) manpage (\"man jq\") and/or https://jqlang.github.io/jq/.\n\nExample:\n\n\t$$ echo '{\"foo\": 0}' | jq .\n\t{\n\t  \"foo\": 0\n\t}\n\n"
+    s.push(if full { "Command options:\n  -n, --null-input          use `null` as the single input value;\n  -R, --raw-input           read each line as string instead of JSON;\n  -s, --slurp               read all inputs into an array and use it as\n                            the single input value;\n  -c, --compact-output      compact instead of pretty-printed output;\n  -r, --raw-output          output strings without escapes and quotes;\n      --raw-output0         implies -r and output NUL after each output;\n  -j, --join-output         implies -r and output without newline after\n                            each output;\n  -a, --ascii-output        output strings by only ASCII characters\n                            using escape sequences;\n  -S, --sort-keys           sort keys of each object on output;\n  -C, --color-output        colorize JSON output;\n  -M, --monochrome-output   disable colored output;\n      --tab                 use tabs for indentation;\n      --indent n            use n spaces for indentation (max 7 spaces);\n      --unbuffered          flush output stream after each output;\n      --stream              parse the input value in streaming fashion;\n      --stream-errors       implies --stream and report parse error as\n                            an array;\n      --seq                 parse input/output as application/json-seq;\n  -f, --from-file file      load filter from the file;\n  -L directory              search modules from the directory;\n      --arg name value      set $$name to the string value;\n      --argjson name value  set $$name to the JSON value;\n      --slurpfile name file set $$name to an array of JSON values read\n                            from the file;\n      --rawfile name file   set $$name to string contents of file;\n      --args                consume remaining arguments as positional\n                            string values;\n      --jsonargs            consume remaining arguments as positional\n                            JSON values;\n  -e, --exit-status         set exit status code based on the output;\n  -V, --version             show the version;\n  --build-configuration     show jq's build configuration;\n  -h, --help                show the help;\n  --                        terminates argument processing;\n\nNamed arguments are also available as $$ARGS.named[], while\npositional arguments are available as $$ARGS.positional[].\n" } else { "For listing the command options, use $name --help.\n" })
+    move s
+}
+
+/// How a run ends, before `-e` has its say: a status, or that nothing came out (-4), or only `null` or `false` (-1).
+priv const NO_OUTPUT: i64 = -4
+priv const NOTHING_TRUE: i64 = -1
+
+priv struct Args {
+    slurp: bool = false, raw_input: bool = false, null_input: bool = false, raw: bool = false, raw0: bool = false, no_newline: bool = false, ascii: bool = false, color: bool = false, plain: bool = false
+    sorted: bool = false, from_file: bool = false, unbuffered: bool = false, status: bool = false, seq: bool = false, stream: bool = false, tells: bool = false, disassemble: bool = false
+    indent: u8 = 2
+}
+
+/// Whether `a` is this option. For short ones it is enough that the letter is in it, and `stacked` counts them.
+priv fn is_option(a: [u8], short: u8, long: str, mut stacked: u64) -> bool {
+    if a.len == 0 || a[0] != '-' || (a.len > 1 && a[1] == '-') { stacked = 0 }
+    if a.len == 0 || a[0] != '-' { return false }
+    if a.len > 1 && a[1] == '-' { return std.bytes.eq(a[2..a.len], long) }
+    if short == 0 || std.bytes.find_byte(a, 0, a.len, short) == a.len { return false }
+    stacked += 1
+    true
+}
+
+priv fn looks_like_option(a: [u8]) -> bool { a.len > 1 && a[0] == '-' && (a[1] == '-' || (a[1] | 32) >= 'a' && (a[1] | 32) <= 'z') }
+
+/// C's `atoi`.
+priv fn leading_number(d: [u8]) -> i64 {
+    let i: u64 = 0
+    while i < d.len && c_space(d[i]) { i += 1 }
+    let neg: bool = i < d.len && d[i] == '-'
+    if i < d.len && (d[i] == '-' || d[i] == '+') { i += 1 }
+    let n: i64 = 0
+    while i < d.len && is_digit(d[i]) { if n < 100_000_000_000 { n = n * 10 + (d[i] - '0').to_i64() }; i += 1 }
+    if neg { -n } else { n }
+}
+
+/// The colours that `JQ_COLORS` asks for. False when it can't be read, and then the usual ones stay.
+priv fn read_colors(d: [u8], mut into: Vec<str>) -> bool {
+    let i: u64 = 0
+    for k in 0..8u64 {
+        if i >= d.len { return true }
+        let e: u64 = std.bytes.find_byte(d, i, d.len, ':')
+        if e - i > 12 { return false }
+        for c in d[i..e] { if !(is_digit(c) || c == ';') { return false } }
+        into[k] = "\x1b[${utf8_of(d[i..e])}m"
+        i = e + 1
+    }
+    true
+}
+
+/// Without the lines at its front that start jq from a shell script.
+priv fn skip_shebang(d: [u8]) -> [u8] {
+    if !std.bytes.starts_with(d, "#!") { return d }
+    let a: u64 = std.bytes.find_byte(d, 0, d.len, '\n')
+    if a + 1 >= d.len || d[a + 1] != '#' { return d }
+    let b: u64 = std.bytes.find_byte(d, a + 1, d.len, '\n')
+    if b + 1 >= d.len || d[b + 1] == '#' || d[b - 1] != '\\' || d[b - 2] == '\\' { return d }
+    let c: u64 = std.bytes.find_byte(d, b + 1, d.len, '\n')
+    if c == d.len { d } else { d[c + 1..d.len] }
+}
+
+pub fn Vm.message(mut m: Vm, parts: [[u8]]) needs { Sys } { let b: Vec<u8> = path_of(parts); m.out.tell(utf8_of(b)) }
+
+/// Says what is wrong with the command line, and how to learn more.
+pub fn Vm.die(mut m: Vm, name: [u8], what: [u8]) -> u8 needs { Sys } {
+    m.message([name, what, "\nUse ", name, " --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.github.io/jq\n"])
+    let _ = m.out.close()
+    2
+}
+
+/// Runs jq. `argv` has the name first.
+pub fn run(argv: Vec<std.bytes.Bytes>) -> u8 needs { Sys, Libm, std.sys.Env } {
+    let input: Input = Input.new()
+    let m: Vm = Vm.new(Heap.new(), Code.new(), move input, Out.new(Sys.isatty(1) != 0))
+    let o: Args = Args {}
+    let name: std.bytes.Bytes = if argv.len() > 0 { argv[0].clone() } else { std.bytes.Bytes.new() }
+    let me: [u8] = name.view_of()
+    let program: Option<std.bytes.Bytes> = .None
+    let positional: V = m.h.array()
+    let named: V = m.h.object()
+    let folders: V = NIL
+    let texts: bool = false
+    let values: bool = false
+    let done: bool = false
+    let i: u64 = 0
+    while i + 1 < argv.len() {
+        i += 1
+        let a: [u8] = argv[i].view_of()
+        let left: u64 = argv.len() - i - 1
+        if done || !looks_like_option(a) {
+            if program is .None { program = .Some(argv[i].clone()) }
+            else if texts { let t: V = m.h.text_of(a); positional = m.h.append(positional, t) }
+            else if values {
+                let v: V = m.h.parse_text(a)
+                if v.kind == INVALID { return m.die(me, ": invalid JSON text passed to --jsonargs") }
+                positional = m.h.append(positional, v)
+            } else { m.input.add(argv[i].clone()) }
+            continue
+        }
+        if a.len == 2 && a[1] == '-' { done = true; continue }
+        if a[1] == 'L' {
+            if folders.kind == NULL { folders = m.h.array() }
+            if a.len > 2 { let p: V = m.h.text_of(real_path(a[2..a.len])); folders = m.h.append(folders, p); continue }
+            if left < 1 { m.message(["-L takes a parameter: (e.g. -L /search/path or -L/search/path)\n"]); return m.die_plain(me) }
+            i += 1
+            let p: V = m.h.text_of(real_path(argv[i].view_of()))
+            folders = m.h.append(folders, p)
+            continue
+        }
+        let n: u64 = 0
+        if is_option(a, 's', "slurp", mut n) { o.slurp = true; if n == 0 { continue } }
+        if is_option(a, 'r', "raw-output", mut n) { o.raw = true; if n == 0 { continue } }
+        if is_option(a, 0, "raw-output0", mut n) { o.raw = true; o.no_newline = true; o.raw0 = true; if n == 0 { continue } }
+        if is_option(a, 'j', "join-output", mut n) { o.raw = true; o.no_newline = true; if n == 0 { continue } }
+        if is_option(a, 'c', "compact-output", mut n) { o.indent = 0; if n == 0 { continue } }
+        if is_option(a, 'C', "color-output", mut n) { o.color = true; if n == 0 { continue } }
+        if is_option(a, 'M', "monochrome-output", mut n) { o.plain = true; if n == 0 { continue } }
+        if is_option(a, 'a', "ascii-output", mut n) { o.ascii = true; if n == 0 { continue } }
+        if is_option(a, 0, "unbuffered", mut n) { o.unbuffered = true; continue }
+        if is_option(a, 'S', "sort-keys", mut n) { o.sorted = true; if n == 0 { continue } }
+        if is_option(a, 'R', "raw-input", mut n) { o.raw_input = true; if n == 0 { continue } }
+        if is_option(a, 'n', "null-input", mut n) { o.null_input = true; if n == 0 { continue } }
+        if is_option(a, 'f', "from-file", mut n) { o.from_file = true; if n == 0 { continue } }
+        if is_option(a, 'b', "binary", mut n) {}
+        if is_option(a, 0, "tab", mut n) { o.indent = 8; continue }
+        if is_option(a, 0, "indent", mut n) {
+            if left < 1 { return m.die(me, ": --indent takes one parameter") }
+            i += 1
+            let k: i64 = leading_number(argv[i].view_of())
+            if k < -1 || k > 7 { return m.die(me, ": --indent takes a number between -1 and 7") }
+            o.indent = if k < 0 { 8 } else { k.to_u8() }
+            continue
+        }
+        if is_option(a, 0, "seq", mut n) { o.seq = true; continue }
+        if is_option(a, 0, "stream", mut n) { o.stream = true; continue }
+        if is_option(a, 0, "stream-errors", mut n) { o.stream = true; o.tells = true; continue }
+        if is_option(a, 'e', "exit-status", mut n) { o.status = true; if n == 0 { continue } }
+        if is_option(a, 0, "args", mut n) { texts = true; values = false; continue }
+        if is_option(a, 0, "jsonargs", mut n) { texts = false; values = true; continue }
+        let how: u8 = if is_option(a, 0, "arg", mut n) { 1 } else if is_option(a, 0, "argjson", mut n) { 2 } else if is_option(a, 0, "rawfile", mut n) { 3 } else if is_option(a, 0, "slurpfile", mut n) { 4 } else { 0 }
+        if how > 0 {
+            if left < 2 { return m.die(me, match how { 1u8 => ": --arg takes two parameters (e.g. --arg varname value)", 2u8 => ": --argjson takes two parameters (e.g. --argjson varname text)", 3u8 => ": --rawfile takes two parameters (e.g. --rawfile varname filename)", _ => ": --slurpfile takes two parameters (e.g. --slurpfile varname filename)" }) }
+            let key: V = m.h.text_of(argv[i + 1].view_of())
+            let given: [u8] = argv[i + 2].view_of()
+            i += 2
+            if m.h.look(named, key).kind != INVALID { continue }
+            let v: V = if how == 1 { m.h.text_of(given) } else if how == 2 { m.h.parse_text(given) } else { load_file(mut m.h, given, how == 3) }
+            if v.kind == INVALID && how == 2 { return m.die(me, ": invalid JSON text passed to --argjson") }
+            if v.kind == INVALID {
+                let e: V = m.h.msg_of(v)
+                let why: Vec<u8> = m.h.c_bytes(e).to_vec()
+                m.message([me, ": Bad JSON in --", if how == 3 { "rawfile" } else { "slurpfile" }, " ", argv[i - 1].view_of(), " ", given, ": ", why, "\n"])
+                return m.end(2, o, -1)
+            }
+            named = m.h.put(named, key, v)
+            continue
+        }
+        if is_option(a, 0, "debug-dump-disasm", mut n) { o.disassemble = true; continue }
+        if is_option(a, 0, "debug-trace=all", mut n) { if n == 0 { continue } }
+        if is_option(a, 0, "debug-trace", mut n) { continue }
+        if is_option(a, 'h', "help", mut n) { m.out.buf.push_str(usage(utf8_of(me), true)); return if m.out.close() != 0 { 2 } else { 0 } }
+        if is_option(a, 'V', "version", mut n) { m.out.buf.push_str("jq-$VERSION\n"); return m.end(0, o, -1) }
+        if is_option(a, 0, "build-configuration", mut n) { m.out.buf.push_str("$CONFIGURATION\n"); return m.end(0, o, -1) }
+        if a.len != n + 1 { return m.die(me, path_of([": Unknown option ", a])) }
+    }
+    let terminal: bool = Sys.isatty(1) != 0
+    let color: bool = terminal && std.sys.Env.var_non_empty("NO_COLOR") is .None
+    if o.color { color = true }
+    if o.plain { color = false }
+    m.style = Style { indent: o.indent, ascii: o.ascii, sorted: o.sorted, colors: if color { ["\x1b[0;90m", "\x1b[0;39m", "\x1b[0;39m", "\x1b[0;39m", "\x1b[0;32m", "\x1b[1;39m", "\x1b[1;39m", "\x1b[1;34m"] } else { [] } }
+    if std.sys.Env.var_bytes("JQ_COLORS") is .Some(c) {
+        let wanted: Vec<str> = ["\x1b[0;90m", "\x1b[0;39m", "\x1b[0;39m", "\x1b[0;39m", "\x1b[0;32m", "\x1b[1;39m", "\x1b[1;39m", "\x1b[1;34m"]
+        if read_colors(c.view_of(), mut wanted) { if color { m.style.colors = move wanted } } else { m.message(["Failed to set $$JQ_COLORS\n"]) }
+    }
+    if folders.kind == NULL { let list: Vec<V> = [m.h.text("~/.jq"), m.h.text("$$ORIGIN/../lib/jq"), m.h.text("$$ORIGIN/../lib")]; folders = m.h.array_of(list) }
+    m.libraries = folders
+    m.origin = m.h.text_of(folder_of(me))
+    if program is .None && (!terminal || Sys.isatty(0) == 0) { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_byte('.'); program = .Some(move b) }
+    let .Some(text) = program else { m.out.tell(usage(utf8_of(me), false)); let _ = m.out.close(); return 2 }
+    let source: Vec<u8> = text.view_of().to_vec()
+    if o.from_file {
+        let t: V = load_file(mut m.h, text.view_of(), true)
+        if t.kind == INVALID { let e: V = m.h.msg_of(t); m.message([me, ": ", m.h.c_bytes(e).to_vec(), "\n"]); return m.end(2, o, -1) }
+        source = m.h.bytes_of(t).to_vec()
+        if std.bytes.find_byte(source, 0, source.len(), 0) < source.len() { m.message(["jq: program file contains NUL bytes\n"]); return m.end(2, o, -1) }
+        m.program_origin = m.h.text_of(real_path(folder_of(text.view_of())))
+    } else { m.program_origin = m.h.text_of(real_path(".")) }
+    let args: V = m.h.object()
+    args = m.h.put_str(args, "positional", positional)
+    args = m.h.put_str(args, "named", m.h.keep(named))
+    named = m.h.put_str(named, "ARGS", args)
+    if m.h.look_str(named, "JQ_BUILD_CONFIGURATION").kind == INVALID { let t: V = m.h.text(CONFIGURATION.clone()); named = m.h.put_str(named, "JQ_BUILD_CONFIGURATION", t) }
+    for e in std.sys.Env.vars_bytes() { let k: V = m.h.text_of(e.key.view_of()); let v: V = m.h.text_of(e.value.view_of()); m.env.push((k, v)) }
+    let fine: bool = m.compile(if o.from_file { skip_shebang(source) } else { source.view_of() }, named)
+    if m.c.said.len() > 0 { m.out.tell(m.c.said.view_of()); m.c.said.clear() }
+    if !fine { return m.end(3, o, -1) }
+    if o.disassemble { m.disassemble(0, 0); m.out.buf.push_byte('\n') }
+    if m.input.count() == 0 { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_byte('-'); m.input.add(move b) }
+    m.input.set_mode(mut m.h, o.raw_input, o.stream, o.tells, o.seq, o.slurp)
+    let status: i64 = NO_OUTPUT
+    let last: i64 = -1
+    if o.null_input { status = m.process(NIL, o) } else {
+        while m.input.failures == 0 {
+            let v: V = m.read_value()
+            if v.kind == INVALID && v.form != WITH_MESSAGE { break }
+            if v.kind != INVALID {
+                status = m.process(v, o)
+                if status <= 0 && status != NO_OUTPUT { last = if status != NOTHING_TRUE { 1 } else { 0 } }
+                if m.halted { break }
+                continue
+            }
+            let e: V = m.h.msg_of(v)
+            let why: Vec<u8> = m.h.c_bytes(e).to_vec()
+            m.h.drop(e)
+            if !o.seq { status = 5; m.message(["jq: parse error: ", why, "\n"]); break }
+            m.message(["jq: ignoring parse error: ", why, "\n"])
+        }
+    }
+    if m.input.failures != 0 { status = 2 }
+    m.end(status, o, last)
+}
+
+pub fn Vm.die_plain(mut m: Vm, name: [u8]) -> u8 needs { Sys } {
+    m.message(["Use ", name, " --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.github.io/jq\n"])
+    let _ = m.out.close()
+    2
+}
+
+/// Writes what is left, and turns the outcome into an exit status.
+pub fn Vm.end(mut m: Vm, given: i64, o: Args, last: i64) -> u8 needs { Sys } {
+    let status: i64 = given
+    let e: i32 = m.out.close()
+    if e != 0 { let _ = write_all(2, "jq: error: writing output failed: ${error_words(e)}\n"); status = 2 }
+    m.input.give_back(mut m.out)
+    if !o.status { return (if status > 0 { status } else { 0 }).to_u8() }
+    if status != NO_OUTPUT { return (if status < 0 { -status } else { status }).to_u8() }
+    if last < 0 { 4 } else if last == 0 { 1 } else { 0 }
+}
+
+/// Runs the program on one input and prints what comes.
+pub fn Vm.process(mut m: Vm, v: V, o: Args) -> i64 needs { Sys, Libm, std.sys.Env } {
+    let status: i64 = NO_OUTPUT
+    m.start(v)
+    let r: V = NONE
+    loop {
+        r = m.next()
+        if r.kind == INVALID { break }
+        if o.raw && r.kind == STRING {
+            if o.ascii { push_json_text(mut m.out.buf, m.h.str_of(r), true) }
+            else if o.raw0 && m.h.c_bytes(r).len != m.h.str_of(r).len() { m.h.drop(r); r = m.h.fail_with("Cannot dump a string containing NUL with --raw-output0 option"); break }
+            else { m.out.buf.push_str(m.h.str_of(r)) }
+            status = 0
+        } else {
+            status = if r.kind == FALSE || r.kind == NULL { NOTHING_TRUE } else { 0 }
+            if o.seq { m.out.buf.push_byte(0x1e) }
+            m.h.push_json(mut m.out.buf, r, m.style, 0)
+        }
+        m.h.drop(r)
+        if !o.no_newline { m.out.buf.push_byte('\n') }
+        if o.raw0 { m.out.buf.push_byte(0) }
+        if o.unbuffered { m.out.flush() } else { m.out.written() }
+    }
+    if m.halted {
+        let code: V = m.exit_code
+        status = if code.kind == INVALID { 0 } else { c_int(m.h.f64_of(code)).to_i64() }
+        let e: V = m.exit_msg
+        if e.kind == STRING { m.out.tell(m.h.bytes_of(e)) } else if e.kind != NULL && e.kind != INVALID { let b: std.bytes.Bytes = m.h.to_json(e); b.push_byte('\n'); m.out.tell(b.view_of()) }
+    } else if r.form == WITH_MESSAGE {
+        let e: V = m.h.msg_of(r)
+        let at: std.bytes.Bytes = m.input.position(mut m.out)
+        if e.kind == STRING { m.message(["jq: error (at ", at.view_of(), "): ", m.h.c_bytes(e).to_vec(), "\n"]) }
+        else { let b: std.bytes.Bytes = if e.kind == INVALID { m.h.invalid_json(e) } else { m.h.to_json(e) }; m.message(["jq: error (at ", at.view_of(), ") (not a string): ", b.view_of(), "\n"]) }
+        m.h.drop(e)
+        status = 5
+    }
+    status
+}
+
+pub fn Heap.invalid_json(h: Heap, _v: V) -> std.bytes.Bytes { let b: std.bytes.Bytes = std.bytes.Bytes.new(); let _ = h.serial; b.push_str("<invalid>"); b }
+
+// `--debug-dump-disasm`
+
+pub fn Vm.indent(mut m: Vm, n: u64) { for _ in 0..n { m.out.buf.push_byte(' ') } }
+
+priv fn four(n: u64) -> str { let s: str = "$n"; let z: str = ""; for _ in s.len()..std.num.max(s.len(), 4) { z.push("0") }; "$z$s" }
+
+pub fn Code.above(c: Code, f: u64, level: u32) -> u64 { let k: u64 = f; for _ in 0..level { k = c.funcs[k].parent.to_u64() }; k }
+
+pub fn Vm.disassemble(mut m: Vm, f: u64, indent: u64) {
+    let params: Vec<u32> = m.c.funcs[f].params.clone()
+    if params.len() > 0 {
+        m.indent(indent)
+        let list: Vec<str> = [m.c.names[p.to_u64()].clone() for p in params]
+        m.out.buf.push_str("[params: ${std.text.join(list, ", ")}]\n")
+    }
+    let start: u64 = m.c.funcs[f].start
+    let end: u64 = start + m.c.funcs[f].size
+    let pc: u64 = start
+    while pc < end {
+        let op: u8 = m.c.words[pc].to_u8()
+        let line: str = "${four(pc - start)} ${OP_NAMES[op.to_u64()]}"
+        let size: u64 = op_len(op).to_u64()
+        if op == CALL_JQ || op == TAIL_CALL_JQ {
+            let n: u64 = m.c.words[pc + 1].to_u64()
+            for k in 0..n + 1 {
+                let level: u32 = m.c.words[pc + 2 + k * 2]
+                let i: u32 = m.c.words[pc + 3 + k * 2]
+                let g: u64 = m.c.above(f, level)
+                let at: u64 = (i & ~NEW_CLOSURE).to_u64()
+                let name: u32 = if i & NEW_CLOSURE != 0 { m.c.funcs[m.c.funcs[g].subs[at].to_u64()].name } else { m.c.funcs[g].params[at] }
+                line.push(" ${m.c.names[name.to_u64()]}:$at")
+                if level > 0 { line.push("^$level") }
+            }
+            size += n * 2
+        } else if op == CALL_BUILTIN { line.push(" ${FUNCTIONS[m.c.words[pc + 2].to_u64()].0}") }
+        else if op_flags(op) & BRANCH != 0 { line.push(" ${four(pc - start + 2 + m.c.words[pc + 1].to_u64())}") }
+        else if op_flags(op) & CONSTANT != 0 { let b: std.bytes.Bytes = m.h.to_json(m.c.consts[m.c.words[pc + 1].to_u64()]); line.push(" "); line.push(utf8_of(b.view_of())) }
+        else if op_flags(op) & VARIABLE != 0 {
+            let level: u32 = m.c.words[pc + 1]
+            let i: u64 = m.c.words[pc + 2].to_u64()
+            line.push(" $$${m.c.names[m.c.funcs[m.c.above(f, level)].vars[i].to_u64()]}:$i")
+            if level > 0 { line.push("^$level") }
+        }
+        m.indent(indent)
+        m.out.buf.push_str(line)
+        m.out.buf.push_byte('\n')
+        pc += size
+    }
+    let subs: Vec<u32> = m.c.funcs[f].subs.clone()
+    for k in 0..subs.len() {
+        m.indent(indent)
+        m.out.buf.push_str("${m.c.names[m.c.funcs[subs[k].to_u64()].name.to_u64()]}:$k:\n")
+        m.disassemble(subs[k].to_u64(), indent + 2)
+    }
+}

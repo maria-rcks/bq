@@ -53,7 +53,7 @@ if __name__ == "__main__":
     checks = 0
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "rows")
-        env = {"LC_ALL": "C.UTF-8", "HOME": d, "BLOOD_JQ_ORIGINAL": path + ".missing"}
+        env = {"LC_ALL": "C.UTF-8", "HOME": d}
         for body in cases:
             for start in (picked, skipped * 40):
                 data = start + body + b"\n" + picked

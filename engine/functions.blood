@@ -1,0 +1,732 @@
+/// What jq's operators and functions do to values (after `src/jv_aux.c`, `src/jv.c` and `src/builtin.c`, MIT).
+/// Arguments are used up unless it says otherwise.
+namespace engine
+
+pub fn Heap.type_error(mut h: Heap, v: V, msg: str) -> V {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    h.push_kind(mut out, v)
+    out.push_byte(' ')
+    out.push_str(msg)
+    h.drop(v)
+    h.fail_bytes(out)
+}
+
+pub fn Heap.type_error2(mut h: Heap, a: V, b: V, msg: str) -> V {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    h.push_kind(mut out, a)
+    out.push_str(" and ")
+    h.push_kind(mut out, b)
+    out.push_byte(' ')
+    out.push_str(msg)
+    h.drop(a)
+    h.drop(b)
+    h.fail_bytes(out)
+}
+
+/// `string ("abc")`
+pub fn Heap.push_kind(mut h: Heap, mut out: std.bytes.Bytes, v: V) {
+    out.push_str(kind_name(v))
+    out.push_str(" (")
+    h.push_short(mut out, v, 15)
+    out.push_byte(')')
+}
+
+pub fn Heap.refuse(mut h: Heap, a: V, b: V, msg: str) -> V { h.drop(a); h.drop(b); h.fail_with(msg) }
+
+/// The operators, by the numbers in `parser.blood`.
+pub fn Heap.binary(mut h: Heap, op: u8, a: V, b: V) -> V {
+    if op <= 4 && a.kind == NUMBER && b.kind == NUMBER {
+        let x: f64 = h.f64_of(a)
+        let y: f64 = h.f64_of(b)
+        if op == 3 && y == 0.0 { return h.type_error2(a, b, "cannot be divided because the divisor is zero") }
+        let r: f64 = 0.0
+        if op == 0 { r = x + y } else if op == 1 { r = x - y } else if op == 2 { r = x * y } else if op == 3 { r = x / y } else {
+            if x.is_nan() || y.is_nan() { r = std.f64.NAN } else {
+                let m: i64 = y.to_i64()
+                if m == 0 { return h.type_error2(a, b, "cannot be divided (remainder) because the divisor is zero") }
+                r = if m == -1 { 0.0 } else { (x.to_i64() % m).to_f64() }
+            }
+        }
+        h.drop(a)
+        h.drop(b)
+        return num(r)
+    }
+    match op {
+        0u8 => h.plus(a, b),
+        1u8 => h.minus(a, b),
+        2u8 => h.times(a, b),
+        3u8 => if a.kind == STRING && b.kind == STRING { h.split(a, b) } else { h.type_error2(a, b, "cannot be divided") },
+        4u8 => h.type_error2(a, b, "cannot be divided (remainder)"),
+        5u8 | 6u8 => {
+            let r: i64 = h.equal(a, b, 0)
+            h.drop(a)
+            h.drop(b)
+            if r < 0 { h.fail_with("Equality check too deep") } else { truth((r == 1) == (op == 5)) }
+        },
+        _ => {
+            let r: i64 = h.cmp(a, b, 0)
+            h.drop(a)
+            h.drop(b)
+            if r == INT_MIN { h.fail_with("Comparison too deep") } else { truth(if op == 7 { r < 0 } else if op == 8 { r > 0 } else if op == 9 { r <= 0 } else { r >= 0 }) }
+        },
+    }
+}
+
+pub fn Heap.plus(mut h: Heap, a: V, b: V) -> V {
+    if a.kind == NULL { return b }
+    if b.kind == NULL { return a }
+    if a.kind == b.kind {
+        if a.kind == STRING { return h.join_texts(a, b) }
+        if a.kind == ARRAY { return h.join_arrays(a, b) }
+        if a.kind == OBJECT { return h.merge(a, b) }
+    }
+    h.type_error2(a, b, "cannot be added")
+}
+
+pub fn Heap.minus(mut h: Heap, a: V, b: V) -> V {
+    if a.kind != ARRAY || b.kind != ARRAY { return h.type_error2(a, b, "cannot be subtracted") }
+    let out: V = h.array()
+    for i in 0..a.len.to_u64() {
+        let x: V = h.at(a, i)
+        let keep: bool = true
+        for j in 0..b.len.to_u64() {
+            let r: i64 = h.equal(x, h.at(b, j), 0)
+            if r < 0 { h.drop(out); return h.refuse(a, b, "Equality check too deep") }
+            if r > 0 { keep = false; break }
+        }
+        if keep { out = h.append(out, h.keep(x)) }
+    }
+    h.drop(a)
+    h.drop(b)
+    out
+}
+
+pub fn Heap.times(mut h: Heap, a: V, b: V) -> V {
+    if a.kind == OBJECT && b.kind == OBJECT { return h.merge_deep(a, b, 0) }
+    if !((a.kind == STRING && b.kind == NUMBER) || (a.kind == NUMBER && b.kind == STRING)) { return h.type_error2(a, b, "cannot be multiplied") }
+    let s: V = if a.kind == STRING { a } else { b }
+    let d: f64 = h.f64_of(if a.kind == STRING { b } else { a })
+    if d < 0.0 || d.is_nan() { h.drop(a); h.drop(b); return NIL }
+    let n: u64 = h.str_of(s).len()
+    if d > 2147483647.0 || n * d.to_u64() >= 2_147_483_647 { return h.refuse(a, b, "Repeat string result too long") }
+    if n * d.to_u64() >= LONGEST_TEXT { return h.refuse(a, b, "String too long") }
+    let many: str = std.text.repeat(h.texts[s.bits].s, d.to_u64())
+    let r: V = h.text(move many)
+    h.drop(a)
+    h.drop(b)
+    r
+}
+
+pub fn Heap.split(mut h: Heap, a: V, sep: V) -> V {
+    let out: V = h.array()
+    let s: str = std.mem.take(mut h.texts[a.bits].s)
+    let by: str = if a.bits == sep.bits { s.clone() } else { h.str_of(sep).to_owned() }
+    let d: [u8] = s
+    if by.is_empty() {
+        let i: u64 = 0
+        while i < d.len {
+            let from: u64 = i
+            let _ = next_char(d, mut i)
+            let t: V = h.text(s[from..i].clone())
+            out = h.append(out, t)
+        }
+    } else {
+        let i: u64 = 0
+        while i < d.len {
+            let k: u64 = std.bytes.find(d, i, d.len, by)
+            let t: V = h.text(s[i..k].clone())
+            out = h.append(out, t)
+            if k + by.len() == d.len { let e: V = h.text(""); out = h.append(out, e) }
+            i = k + by.len()
+        }
+    }
+    h.texts[a.bits].s = move s
+    h.drop(a)
+    h.drop(sep)
+    out
+}
+
+/// The characters from `start` up to `end` of the text `v`, which stays.
+pub fn Heap.cut_text(mut h: Heap, v: V, start: i64, end: i64) -> V {
+    let s: str = std.mem.take(mut h.texts[v.bits].s)
+    let d: [u8] = s
+    let n: i64 = d.len.to_i64()
+    let a: i64 = std.num.clamp(if start < 0 { n + start } else { start }, 0, n)
+    let b: i64 = std.num.max(std.num.min(if end < 0 { n + end } else { end }, n), a)
+    let from: u64 = 0
+    if std.bytes.is_ascii(d) { from = a.to_u64() } else {
+        for _ in 0..a.to_u64() { if from >= d.len { break }; let _ = next_char(d, mut from) }
+    }
+    let to: u64 = from
+    if std.bytes.is_ascii(d) { to = b.to_u64() } else {
+        for _ in a.to_u64()..b.to_u64() { if to >= d.len { break }; let _ = next_char(d, mut to) }
+    }
+    let t: str = s[from..to].clone()
+    h.texts[v.bits].s = move s
+    h.text(move t)
+}
+
+pub fn count_chars(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in d { if c & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+// Paths.
+
+/// The bounds that the object `k` gives for a slice of `t`. Both stay. A mistake is answered as one.
+pub fn Heap.bounds(mut h: Heap, t: V, k: V, mut start: u64, mut end: u64) -> V {
+    let s: V = h.look_str(k, "start")
+    let e: V = h.look_str(k, "end")
+    let len: i64 = if t.kind == ARRAY { t.len.to_i64() } else { count_chars(h.bytes_of(t)).to_i64() }
+    if (s.kind != NULL && s.kind != NUMBER) || (e.kind != NULL && e.kind != NUMBER) { return h.fail_with("Array/string slice indices must be integers") }
+    let n: f64 = len.to_f64()
+    let a: f64 = if s.kind == NULL { 0.0 } else { h.f64_of(s) }
+    let b: f64 = if e.kind == NULL { n } else { h.f64_of(e) }
+    if a.is_nan() { a = 0.0 }
+    if a < 0.0 { a += n }
+    if a < 0.0 { a = 0.0 }
+    if a > n { a = n }
+    let from: i64 = a.to_i64()
+    if b.is_nan() { b = n }
+    if b < 0.0 { b += n }
+    if b < 0.0 { b = from.to_f64() }
+    let to: i64 = if b > 2147483647.0 { INT_MAX } else { b.to_i64() }
+    if to > len { to = len }
+    if to < len && to.to_f64() < b { to += 1 }
+    if to < from { to = from }
+    start = from.to_u64()
+    end = to.to_u64()
+    YES
+}
+
+/// `t[k]`. Uses up `t`, and `k` stays.
+pub fn Heap.get(mut h: Heap, t: V, k: V) -> V {
+    if t.kind == OBJECT && k.kind == STRING {
+        let v: V = h.look(t, k)
+        let r: V = if v.kind == INVALID { NIL } else { h.keep(v) }
+        h.drop(t)
+        return r
+    }
+    if t.kind == ARRAY && k.kind == NUMBER {
+        let x: f64 = h.f64_of(k)
+        let r: V = NIL
+        if !x.is_nan() {
+            let i: i64 = x.to_i32().to_i64()
+            if i < 0 { i += t.len.to_i64() }
+            if i >= 0 && i < t.len.to_i64() { r = h.keep(h.at(t, i.to_u64())) }
+        }
+        h.drop(t)
+        return r
+    }
+    if k.kind == OBJECT && (t.kind == ARRAY || t.kind == STRING) {
+        let from: u64 = 0
+        let to: u64 = 0
+        let ok: V = h.bounds(t, k, mut from, mut to)
+        if ok.kind == INVALID { h.drop(t); return ok }
+        if t.kind == ARRAY { return h.slice(t, from, to) }
+        let r: V = h.cut_text(t, from.to_i64(), to.to_i64())
+        h.drop(t)
+        return r
+    }
+    if t.kind == ARRAY && k.kind == ARRAY { return h.indexes(t, k) }
+    if t.kind == NULL && (k.kind == STRING || k.kind == NUMBER || k.kind == OBJECT) { return NIL }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("Cannot index ${kind_name(t)} with ")
+    if k.kind == STRING && h.str_of(k).len() < 30 {
+        out.push_str("string \"")
+        out.push_bytes(h.c_bytes(k))
+        out.push_byte('"')
+    } else { out.push_str(kind_name(k)) }
+    h.drop(t)
+    h.fail_bytes(out)
+}
+
+/// Where in `a` the items of `b` come one after the other. Uses up `a`.
+pub fn Heap.indexes(mut h: Heap, a: V, b: V) -> V {
+    let out: V = h.array()
+    for i in 0..a.len.to_u64() {
+        // jq goes on after an item that differs, and a later one that is alike sets nothing right again.
+        let at: i64 = -1
+        for j in 0..b.len.to_u64() {
+            let x: V = if i + j < a.len.to_u64() { h.at(a, i + j) } else { NONE }
+            let r: i64 = h.equal(x, h.at(b, j), 0)
+            if r < 0 { h.drop(out); h.drop(a); return h.fail_with("Equality check too deep") }
+            if r == 0 { at = -1 } else if j == 0 && at == -1 { at = i.to_i64() }
+        }
+        if at > -1 { out = h.append(out, num_of(at)) }
+    }
+    h.drop(a)
+    out
+}
+
+/// `t` with `v` at `k`. `k` stays.
+pub fn Heap.set(mut h: Heap, t: V, k: V, v: V) -> V {
+    if v.kind == INVALID { h.drop(t); return v }
+    let empty: bool = t.kind == NULL
+    if k.kind == STRING && (t.kind == OBJECT || empty) {
+        let o: V = if empty { h.object() } else { t }
+        let key: V = h.keep(k)
+        return h.put(o, key, v)
+    }
+    if k.kind == NUMBER && (t.kind == ARRAY || empty) {
+        let x: f64 = h.f64_of(k)
+        // jq lets the value go here without freeing it.
+        if x.is_nan() { h.drop(t); h.drop(v); return h.fail_with("Cannot set array element at NaN index") }
+        let a: V = if empty { h.array() } else { t }
+        return h.set_at(a, x.to_i32().to_i64(), v)
+    }
+    if k.kind == OBJECT && (t.kind == ARRAY || empty) {
+        let a: V = if empty { h.array() } else { t }
+        let from: u64 = 0
+        let to: u64 = 0
+        let ok: V = h.bounds(a, k, mut from, mut to)
+        if ok.kind == INVALID { h.drop(a); h.drop(v); return ok }
+        if v.kind != ARRAY { h.drop(a); h.drop(v); return h.fail_with("A slice of an array can only be assigned another array") }
+        let n: i64 = a.len.to_i64()
+        let gone: i64 = to.to_i64() - from.to_i64()
+        let come: i64 = v.len.to_i64()
+        if gone < come {
+            let i: i64 = n - 1
+            while i >= to.to_i64() && a.kind != INVALID { let x: V = h.keep(h.at(a, i.to_u64())); a = h.set_at(a, i + come - gone, x); i -= 1 }
+        } else if gone > come {
+            for i in to..n.to_u64() { let x: V = h.keep(h.at(a, i)); a = h.set_at(a, i.to_i64() - gone + come, x) }
+            a = h.slice(a, 0, (n - gone + come).to_u64())
+        }
+        for i in 0..come.to_u64() { if a.kind == INVALID { break }; a = h.set_at(a, (from + i).to_i64(), h.keep(h.at(v, i))) }
+        h.drop(v)
+        return a
+    }
+    let msg: str = if k.kind == OBJECT && t.kind == STRING { "Cannot update string slices" } else { "Cannot update field at ${kind_name(k)} index of ${kind_name(t)}" }
+    h.drop(t)
+    h.drop(v)
+    h.fail_with(msg)
+}
+
+pub fn Heap.has(mut h: Heap, t: V, k: V) -> V {
+    let r: V = NO
+    if t.kind == NULL { h.drop(k); return NO }
+    if t.kind == OBJECT && k.kind == STRING { r = truth(h.look(t, k).kind != INVALID) }
+    else if t.kind == ARRAY && k.kind == NUMBER {
+        let x: f64 = h.f64_of(k)
+        r = truth(!x.is_nan() && x > -1.0 && x < t.len.to_f64())
+    } else { r = h.fail_with("Cannot check whether ${kind_name(t)} has a ${kind_name(k)} key") }
+    h.drop(t)
+    h.drop(k)
+    r
+}
+
+/// `root` with `value` at the end of `path`, from its item `i` on. `path` stays.
+pub fn Heap.set_path(mut h: Heap, root: V, path: V, i: u64, value: V) -> V {
+    if root.kind == INVALID { h.drop(value); return root }
+    if i == path.len.to_u64() { h.drop(root); return value }
+    let k: V = h.at(path, i)
+    let sub: V = h.get(h.keep(root), k)
+    if k.kind == OBJECT { let v: V = h.set_path(sub, path, i + 1, value); return h.set(root, k, v) }
+    if sub.kind == INVALID { h.drop(root); h.drop(value); return sub }
+    // With the old value taken out, what is inside belongs to nobody else and can be changed in place.
+    let rest: V = h.set(root, k, NIL)
+    if rest.kind == INVALID { h.drop(sub); h.drop(value); return rest }
+    let v: V = h.set_path(sub, path, i + 1, value)
+    h.set(rest, k, v)
+}
+
+pub fn Heap.setpath(mut h: Heap, root: V, path: V, value: V) -> V {
+    if path.kind != ARRAY { h.drop(value); return h.refuse(root, path, "Path must be specified as an array") }
+    if path.len > 10_000 { h.drop(value); return h.refuse(root, path, "Path too deep") }
+    let r: V = h.set_path(root, path, 0, value)
+    h.drop(path)
+    r
+}
+
+/// Uses up `root`, and `path` stays.
+pub fn Heap.getpath(mut h: Heap, root: V, path: V) -> V {
+    if path.kind != ARRAY { h.drop(root); return h.fail_with("Path must be specified as an array") }
+    if path.len > 10_000 { h.drop(root); return h.fail_with("Path too deep") }
+    let v: V = root
+    for i in 0..path.len.to_u64() {
+        v = h.get(v, h.at(path, i))
+        if v.kind == INVALID { return v }
+    }
+    v
+}
+
+/// `t` without `keys`, which are in order.
+pub fn Heap.dels(mut h: Heap, t: V, keys: Vec<V>) -> V {
+    if t.kind == NULL || keys.is_empty() { return t }
+    if t.kind == ARRAY {
+        let below: Vec<i64> = []
+        let above: Vec<i64> = []
+        let cuts: Vec<(u64, u64)> = []
+        for k in keys {
+            if k.kind == NUMBER {
+                let x: f64 = h.f64_of(k)
+                if x < 0.0 { below.push(x.to_i32().to_i64()) } else { above.push(x.to_i32().to_i64()) }
+            } else if k.kind == OBJECT {
+                let from: u64 = 0
+                let to: u64 = 0
+                let ok: V = h.bounds(t, k, mut from, mut to)
+                if ok.kind == INVALID { h.drop(t); return ok }
+                cuts.push((from, to))
+            } else { h.drop(t); return h.fail_with("Cannot delete ${kind_name(k)} element of array") }
+        }
+        let out: V = h.array_sized(t.len.to_u64())
+        let b: u64 = 0
+        let a: u64 = 0
+        let n: i64 = t.len.to_i64()
+        for i in 0..t.len.to_u64() {
+            let at: i64 = i.to_i64()
+            let gone: bool = false
+            while b < below.len() {
+                let d: i64 = n + below[b]
+                if at == d { gone = true }
+                if at < d { break }
+                b += 1
+            }
+            while a < above.len() {
+                if at == above[a] { gone = true }
+                if at < above[a] { break }
+                a += 1
+            }
+            for c in cuts { if c.0 <= i && i < c.1 { gone = true } }
+            if !gone { out = h.append(out, h.keep(h.at(t, i))) }
+        }
+        h.drop(t)
+        return out
+    }
+    if t.kind == OBJECT {
+        let o: V = t
+        for k in keys {
+            if k.kind != STRING { h.drop(o); return h.fail_with("Cannot delete ${kind_name(k)} field of object") }
+            let key: V = h.keep(k)
+            o = h.take_out(o, key)
+        }
+        return o
+    }
+    let msg: str = "Cannot delete fields from ${kind_name(t)}"
+    h.drop(t)
+    h.fail_with(msg)
+}
+
+/// The paths `from` up to `to` of `paths` are alike up to `depth`.
+pub fn Heap.del_sorted(mut h: Heap, given: V, paths: V, from: u64, to: u64, depth: u64) -> V {
+    let object: V = given
+    let keys: Vec<V> = []
+    let i: u64 = from
+    while i < to {
+        let p: V = h.at(paths, i)
+        let key: V = h.at(p, depth)
+        let whole: bool = p.len.to_u64() == depth + 1
+        let j: u64 = i
+        while j < to && h.equal(key, h.at(h.at(paths, j), depth), 0) == 1 { j += 1 }
+        // jq would look at the same path for ever when a `nan` is in it.
+        if j == i { j = i + 1 }
+        if whole { keys.push(key) } else {
+            let sub: V = h.get(h.keep(object), key)
+            if sub.kind == INVALID { h.drop(object); return sub }
+            if sub.kind != NULL {
+                let new: V = h.del_sorted(sub, paths, i, j, depth + 1)
+                if new.kind == INVALID { h.drop(object); return new }
+                object = h.set(object, key, new)
+                if object.kind == INVALID { return object }
+            }
+        }
+        i = j
+    }
+    h.dels(object, keys)
+}
+
+pub fn Heap.delpaths(mut h: Heap, object: V, given: V) -> V {
+    if given.kind != ARRAY { return h.refuse(object, given, "Paths must be specified as an array") }
+    let paths: V = h.sort(h.keep(given), given)
+    if paths.kind == INVALID { h.drop(object); return paths }
+    for i in 0..paths.len.to_u64() {
+        let p: V = h.at(paths, i)
+        if p.kind != ARRAY { let m: str = "Path must be specified as array, not ${kind_name(p)}"; return h.refuse(object, paths, m) }
+        if p.len > 10_000 { return h.refuse(object, paths, "Path too deep") }
+    }
+    if paths.len == 0 { h.drop(paths); return object }
+    if h.at(paths, 0).len == 0 { h.drop(paths); h.drop(object); return NIL }
+    let r: V = h.del_sorted(object, paths, 0, paths.len.to_u64(), 0)
+    h.drop(paths)
+    r
+}
+
+// Order.
+
+/// The numbers of the items of `keys` in their order. `.None` when two were too deep to compare.
+pub fn Heap.order(mut h: Heap, keys: V) -> Option<Vec<u32>> {
+    let n: u64 = keys.len.to_u64()
+    let at: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { at.push(i.to_u32()) }
+    // Plain numbers and texts, alone or as the one item that `sort_by` makes of them, are compared directly.
+    let ks: Vec<V> = Vec.with_capacity(n)
+    let one: bool = n > 0
+    for i in 0..n { let k: V = h.at(keys, i); if k.kind != ARRAY || k.len != 1 { one = false; break } }
+    let numbers: bool = true
+    let texts: bool = true
+    for i in 0..n {
+        let k: V = h.at(keys, i)
+        if one { k = h.at(k, 0) }
+        if k.kind != NUMBER || k.form == EXACT || h.is_nan(k) { numbers = false }
+        if k.kind != STRING { texts = false }
+        ks.push(k)
+    }
+    let spare: Vec<u32> = Vec.filled(n, 0u32)
+    if numbers {
+        merge_sort(mut at, mut spare, 0, n, { a, b => !(std.f64.from_bits(ks[a.to_u64()].bits) > std.f64.from_bits(ks[b.to_u64()].bits)) })
+        return .Some(move at)
+    }
+    if texts {
+        let cells: Vec<Text> = std.mem.take(mut h.texts)
+        merge_sort(mut at, mut spare, 0, n, { a, b => !(std.text.cmp(cells[ks[a.to_u64()].bits].s, cells[ks[b.to_u64()].bits].s) is .Greater) })
+        h.texts = move cells
+        return .Some(move at)
+    }
+    let deep: bool = false
+    if one { for i in 0..n { ks[i] = h.at(keys, i) } }
+    h.merge_values(ks, mut at, mut spare, 0, n, mut deep)
+    if deep { .None } else { .Some(move at) }
+}
+
+priv fn merge_sort(mut at: Vec<u32>, mut spare: Vec<u32>, from: u64, to: u64, first: (u32, u32) -> bool) {
+    if to - from < 2 { return }
+    let mid: u64 = from + (to - from) / 2
+    merge_sort(mut at, mut spare, from, mid, first)
+    merge_sort(mut at, mut spare, mid, to, first)
+    if first(at[mid - 1], at[mid]) { return }
+    let i: u64 = from
+    let j: u64 = mid
+    for k in from..to {
+        if j >= to || (i < mid && first(at[i], at[j])) { spare[k] = at[i]; i += 1 } else { spare[k] = at[j]; j += 1 }
+    }
+    for k in from..to { at[k] = spare[k] }
+}
+
+/// As `qsort` of the C library does it, whose steps show when a `nan` makes the order contradict itself.
+pub fn Heap.merge_values(mut h: Heap, ks: Vec<V>, mut at: Vec<u32>, mut spare: Vec<u32>, from: u64, to: u64, mut deep: bool) {
+    if to - from < 2 { return }
+    let mid: u64 = from + (to - from) / 2
+    h.merge_values(ks, mut at, mut spare, from, mid, mut deep)
+    h.merge_values(ks, mut at, mut spare, mid, to, mut deep)
+    let i: u64 = from
+    let j: u64 = mid
+    let k: u64 = from
+    while i < mid && j < to {
+        let r: i64 = h.cmp(ks[at[i].to_u64()], ks[at[j].to_u64()], 0)
+        if r == INT_MIN { deep = true; r = 0 } else if r == 0 { r = at[i].to_i64() - at[j].to_i64() }
+        if r <= 0 { spare[k] = at[i]; i += 1 } else { spare[k] = at[j]; j += 1 }
+        k += 1
+    }
+    while i < mid { spare[k] = at[i]; i += 1; k += 1 }
+    for x in from..k { at[x] = spare[x] }
+}
+
+pub fn Heap.sort(mut h: Heap, objects: V, keys: V) -> V {
+    let .Some(at) = h.order(keys) else { return h.refuse(objects, keys, "Comparison too deep") }
+    let out: V = h.array_sized(at.len())
+    for i in at { out = h.append(out, h.keep(h.at(objects, i.to_u64()))) }
+    h.drop(objects)
+    h.drop(keys)
+    out
+}
+
+pub fn Heap.group(mut h: Heap, objects: V, keys: V) -> V {
+    let .Some(at) = h.order(keys) else { return h.refuse(objects, keys, "Comparison too deep") }
+    let out: V = h.array()
+    if at.len() > 0 {
+        let key: V = h.at(keys, at[0].to_u64())
+        let group: V = h.array()
+        for n in 0..at.len() {
+            let i: u64 = at[n].to_u64()
+            let k: V = h.at(keys, i)
+            if n > 0 {
+                let r: i64 = h.equal(key, k, 0)
+                if r < 0 { h.drop(group); h.drop(out); return h.refuse(objects, keys, "Equality check too deep") }
+                if r == 0 { key = k; out = h.append(out, group); group = h.array() }
+            }
+            group = h.append(group, h.keep(h.at(objects, i)))
+        }
+        out = h.append(out, group)
+    }
+    h.drop(objects)
+    h.drop(keys)
+    out
+}
+
+pub fn Heap.extreme(mut h: Heap, values: V, keys: V, least: bool) -> V {
+    if values.kind != ARRAY || keys.kind != ARRAY { return h.type_error2(values, keys, "cannot be iterated over") }
+    if values.len != keys.len { return h.type_error2(values, keys, "have wrong length") }
+    let best: u64 = 0
+    for i in 1..std.num.max(values.len, 1u32).to_u64() {
+        let r: i64 = h.cmp(h.at(keys, i), h.at(keys, best), 0)
+        if r == INT_MIN { return h.refuse(values, keys, "Comparison too deep") }
+        if (r < 0) == least { best = i }
+    }
+    let r: V = if values.len == 0 { NIL } else { h.keep(h.at(values, best)) }
+    h.drop(values)
+    h.drop(keys)
+    r
+}
+
+pub fn Heap.keys(mut h: Heap, v: V, sorted: bool) -> V {
+    if v.kind != OBJECT && v.kind != ARRAY { return h.type_error(v, "has no keys") }
+    let out: V = h.array()
+    if v.kind == ARRAY { for i in 0..v.len.to_u64() { out = h.append(out, num(i.to_f64())) } }
+    else if sorted { for k in h.sorted_keys(v) { out = h.append(out, h.keep(k)) } }
+    else { for i in 0..h.slots_of(v) { let s: Slot = h.slot(v, i); if s.key != NOWHERE { out = h.append(out, h.keep(key_of(s))) } } }
+    h.drop(v)
+    out
+}
+
+// Texts.
+
+pub fn Heap.tostring(mut h: Heap, v: V) -> V {
+    if v.kind == STRING { return v }
+    let t: V = h.json_text(v)
+    h.drop(v)
+    t
+}
+
+pub fn Heap.explode(mut h: Heap, v: V) -> V {
+    let s: str = h.str_of(v).to_owned()
+    let d: [u8] = s
+    let out: V = h.array_sized(d.len)
+    let i: u64 = 0
+    while i < d.len { out = h.append(out, num(next_char(d, mut i).to_f64())) }
+    h.drop(v)
+    out
+}
+
+pub fn Heap.implode(mut h: Heap, v: V) -> V {
+    let s: str = ""
+    for i in 0..v.len.to_u64() {
+        let x: V = h.at(v, i)
+        if x.kind != NUMBER || h.is_nan(x) { h.drop(h.keep(v)); let y: V = h.keep(x); h.drop(v); return h.type_error(y, "can't be imploded, unicode codepoint needs to be numeric") }
+        let c: i64 = h.f64_of(x).to_i32().to_i64()
+        s.push_scalar(if c < 0 || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) { 0xfffdu32 } else { c.to_u32() })
+    }
+    h.drop(v)
+    h.text(move s)
+}
+
+pub fn Heap.text_indexes(mut h: Heap, a: V, b: V) -> V {
+    let out: V = h.array()
+    let by: str = h.str_of(b).to_owned()
+    if !by.is_empty() {
+        let s: str = std.mem.take(mut h.texts[a.bits].s)
+        let hay: [u8] = if a.bits == b.bits { by } else { s }
+        let i: u64 = 0
+        loop {
+            let k: u64 = std.bytes.find(hay, i, hay.len, by)
+            if k >= hay.len { break }
+            out = h.append(out, num(k.to_f64()))
+            i = k + 1
+        }
+        h.texts[a.bits].s = move s
+    }
+    h.drop(a)
+    h.drop(b)
+    out
+}
+
+/// `d` with each byte in `from` replaced. A zero byte always becomes `\0`, as in jq.
+priv fn push_escaped(mut out: std.bytes.Bytes, d: [u8], from: [u8], to: [str]) {
+    let done: u64 = 0
+    for i in 0..d.len {
+        let c: u8 = d[i]
+        if c >= 0x80 { continue }
+        let k: u64 = from.len
+        for j in 0..from.len { if from[j] == c { k = j; break } }
+        if k == from.len && c != 0 { continue }
+        out.push_bytes(d[done..i])
+        out.push_str(if k == from.len { "\\0" } else { to[k] })
+        done = i + 1
+    }
+    out.push_bytes(d[done..d.len])
+}
+
+priv const BASE64: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn base64_value(c: u8) -> u32 {
+    if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 26 } else if is_digit(c) { (c - '0').to_u32() + 52 }
+    else if c == '+' { 62 } else if c == '/' { 63 } else { 255 }
+}
+
+pub fn Heap.format(mut h: Heap, input: V, fmt: V) -> V {
+    if fmt.kind != STRING { h.drop(input); return h.type_error(fmt, "is not a valid format") }
+    let name: str = utf8_of(h.c_bytes(fmt))
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if name == "json" { h.drop(fmt); let t: V = h.json_text(input); h.drop(input); return t }
+    if name == "text" { h.drop(fmt); return h.tostring(input) }
+    if name == "csv" || name == "tsv" {
+        h.drop(fmt)
+        let csv: bool = name == "csv"
+        if input.kind != ARRAY { return h.type_error(input, if csv { "cannot be csv-formatted, only array" } else { "cannot be tsv-formatted, only array" }) }
+        for i in 0..input.len.to_u64() {
+            if i > 0 { out.push_byte(if csv { ',' } else { '\t' }) }
+            let x: V = h.at(input, i)
+            if x.kind == ARRAY || x.kind == OBJECT { let y: V = h.keep(x); h.drop(input); return h.type_error(y, "is not valid in a csv row") }
+            if x.kind == STRING {
+                if csv { out.push_byte('"'); push_escaped(mut out, h.bytes_of(x), b"\"", ["\"\""]); out.push_byte('"') }
+                else { push_escaped(mut out, h.bytes_of(x), b"\t\r\n\\", ["\\t", "\\r", "\\n", "\\\\"]) }
+            } else if x.kind != NULL && !(x.kind == NUMBER && h.is_nan(x)) { h.push_json(mut out, x, Style {}, 0) }
+        }
+        h.drop(input)
+        return h.text(out.into_str_lossy())
+    }
+    if name == "sh" {
+        h.drop(fmt)
+        let a: V = if input.kind == ARRAY { input } else { h.array_of([input]) }
+        for i in 0..a.len.to_u64() {
+            if i > 0 { out.push_byte(' ') }
+            let x: V = h.at(a, i)
+            if x.kind == ARRAY || x.kind == OBJECT { let y: V = h.keep(x); h.drop(a); return h.type_error(y, "can not be escaped for shell") }
+            if x.kind == STRING { out.push_byte('\''); push_escaped(mut out, h.bytes_of(x), b"'", ["'\\''"]); out.push_byte('\'') }
+            else { h.push_json(mut out, x, Style {}, 0) }
+        }
+        h.drop(a)
+        return h.text(out.into_str_lossy())
+    }
+    if !(name == "html" || name == "uri" || name == "base64" || name == "base64d") {
+        let t: V = h.push_text(fmt, " is not a valid format")
+        h.drop(input)
+        return h.fail(t)
+    }
+    h.drop(fmt)
+    let s: V = h.tostring(input)
+    if s.kind == INVALID { return s }
+    let d: [u8] = h.texts[s.bits].s.clone()
+    if name == "html" { push_escaped(mut out, d, b"&<>'\"", ["&amp;", "&lt;", "&gt;", "&apos;", "&quot;"]) }
+    else if name == "uri" {
+        for c in d {
+            if is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.' || c == '~' { out.push_byte(c) }
+            else { out.push_byte('%'); out.push_hex(c.to_u64(), 2, .Upper) }
+        }
+    } else if name == "base64" {
+        let i: u64 = 0
+        while i < d.len {
+            let n: u64 = std.num.min(d.len - i, 3)
+            let code: u64 = 0
+            for j in 0..3u64 { code = (code << 8) | (if j < n { d[i + j].to_u64() } else { 0u64 }) }
+            for j in 0..4u64 { out.push_byte(if j > n { '=' } else { BASE64[(code >> (18 - j * 6)) & 63] }) }
+            i += 3
+        }
+    } else {
+        let code: u32 = 0
+        let got: u64 = 0
+        for c in d {
+            if c == '=' { break }
+            let x: u32 = base64_value(c)
+            if x == 255 { return h.type_error(s, "is not valid base64 data") }
+            code = (code << 6) | x
+            got += 1
+            if got == 4 { out.push_byte((code >> 16).to_u8()); out.push_byte((code >> 8).to_u8()); out.push_byte(code.to_u8()); got = 0; code = 0 }
+        }
+        if got == 3 { out.push_byte((code >> 10).to_u8()); out.push_byte((code >> 2).to_u8()) }
+        else if got == 2 { out.push_byte((code >> 4).to_u8()) }
+        else if got == 1 { return h.type_error(s, "trailing base64 byte found") }
+    }
+    h.drop(s)
+    h.text_of(out.view_of())
+}

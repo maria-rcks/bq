@@ -1,5 +1,5 @@
-/// Two packages, because only a package's entry may provide the C library.
+/// `jq` has the command and its fast paths, `engine` the whole language, `host` the system calls of the former.
 Workspace {
-    members: ["original", "jq"]
+    members: ["host", "engine", "jq"]
     toolchain: "0.0.22"
 }

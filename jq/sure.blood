@@ -1,7 +1,7 @@
 /// Which filters are certain to mean the same to jq 1.7.1 and to this program. jq's grammar has corners
 /// that no list of exceptions ever covered: a `?` before `as`, a minus before a product, `break` with a name
 /// that isn't one. So this says yes only to filters written in the plain way that nearly all are, and
-/// to functions that were compared closely. The original gets the rest before any input is read.
+/// to functions that were compared closely. The engine gets the rest before any input is read.
 namespace jq
 
 /// The functions answered here, with the number of their arguments.
@@ -633,7 +633,9 @@ priv fn plain_options(raw: [std.bytes.Bytes]) -> bool {
         if v.len == 1u64 { return false }
         if v[1] != '-' {
             for k in 1u64..v.len {
+                // jq counts the letters it knows, each once, so a second one is unknown to it.
                 let known: bool = false
+                if std.bytes.find_byte(v, 1u64, v.len, v[k]) != k { return false }
                 for c in b"crsnejSaM" { if v[k] == c { known = true } }
                 if !known { return false }
             }
@@ -986,7 +988,7 @@ priv const AGAIN: u64 = 400u64
 
 /// Looks through the whole input for such numbers, or such letters, before anything is done with it. True as well
 /// when that can't be done: a pipe can only be looked into as far as it holds everything already.
-priv fn input_may_decide(files: Vec<Input>, numbers: bool, letters: bool) -> bool needs { std.sys.Fs, original.HostSys } {
+priv fn input_may_decide(files: Vec<Input>, numbers: bool, letters: bool) -> bool needs { std.sys.Fs, host.HostSys } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     if files.len() > 0u64 {
         let .File { path } = files[0] else { return true }
@@ -1004,22 +1006,22 @@ priv fn input_may_decide(files: Vec<Input>, numbers: bool, letters: bool) -> boo
         std.sys.Fs.close_quiet(move handle)
         return found
     }
-    let start: i64 = try { original.HostSys.lseek(0i32, 0i64, 1i32)? } catch { std.os.Errno { .. } => {
-        let .Some(all) = original.whole_pipe() else { return true }
+    let start: i64 = try { host.HostSys.lseek(0i32, 0i64, 1i32)? } catch { std.os.Errno { .. } => {
+        let .Some(all) = host.whole_pipe() else { return true }
         return (numbers && may_hold_odd_number(all.view_of())) || (letters && may_hold_folding_letter(all.view_of()))
     } }
     let found: bool = try {
         loop {
             let was: u64 = buf.len()
             buf.resize(was + LOOKED_AT, 0u8)
-            let n: i64 = original.HostSys.read(0i32, mut buf.slice_mut(was, was + LOOKED_AT), LOOKED_AT)?
+            let n: i64 = host.HostSys.read(0i32, mut buf.slice_mut(was, was + LOOKED_AT), LOOKED_AT)?
             buf.truncate(was + n.to_u64())
             if n == 0i64 { break false }
             if (numbers && may_hold_odd_number(buf.view_of())) || (letters && may_hold_folding_letter(buf.view_of())) { break true }
             if buf.len() > AGAIN { buf.consume(buf.len() - AGAIN) }
         }
     } catch { std.os.Errno { .. } => true }
-    // The original, or the reading proper, begins where this did.
-    let back: bool = try { original.HostSys.lseek(0i32, start, 0i32)? == start } catch { std.os.Errno { .. } => false }
+    // The engine, or the reading proper, begins where this did.
+    let back: bool = try { host.HostSys.lseek(0i32, start, 0i32)? == start } catch { std.os.Errno { .. } => false }
     found || !back
 }

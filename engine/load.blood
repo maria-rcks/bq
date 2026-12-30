@@ -1,0 +1,389 @@
+/// Puts a program together with the modules it names (after jq's `src/linker.c`, MIT) and with those of jq's
+/// own functions that it uses.
+namespace engine
+
+priv struct Library { path: Vec<u8>, block: Block, data: bool }
+
+/// What is loaded already, and what is being loaded right now.
+priv struct Loading { libs: Vec<Library>, open: Vec<Vec<u8>> }
+
+/// A file as jq loads it: as text, or as an array of the values in it. A mistake is in the message.
+pub fn load_file(mut h: Heap, path: [u8], raw: bool) -> V needs { Sys } {
+    let could_not: std.bytes.Bytes = std.bytes.Bytes.new()
+    could_not.push_str("Could not open ")
+    could_not.push_bytes(path)
+    could_not.push_str(": ")
+    let fd: i32 = try { Sys.open(c_path(path).view_of(), 0o2000000)? } catch { std.os.Errno { code } => { could_not.push_str(error_words(code)); return h.fail_bytes(could_not) } }
+    let st: [u8; 144] = [0u8; 144]
+    let folder: bool = try { let _ = Sys.fstat(fd, mut st)?; std.bytes.load_u32_le(st, 24) & 0o170000 == 0o040000 } catch { std.os.Errno { .. } => true }
+    if folder { let _ = try Sys.close(fd); could_not.push_str("It's a directory"); return h.fail_bytes(could_not) }
+    let r: Reader = Reader.new()
+    let text: V = if raw { h.text("") } else { h.array() }
+    let buf: Vec<u8> = Vec.filled(4_100, 0u8)
+    let error: i32 = 0
+    let ended: bool = false
+    while !ended {
+        let n: u64 = read_full(fd, mut buf, 0, 4_096, mut error)
+        if error != 0 { break }
+        ended = n < 4_096
+        if n == 0 { break }
+        // A character that the end of the buffer cuts is read to its end.
+        let missing: u64 = cut_char(buf.view_of()[0..n])
+        if missing > 0 && !ended { let k: u64 = read_full(fd, mut buf, n, missing, mut error); if k < missing { ended = true }; n += k }
+        if raw {
+            let part: str = utf8_of(buf.view_of()[0..n])
+            text = h.push_text(text, part)
+            if text.kind == INVALID { break }
+        } else {
+            r.raw.push_bytes(buf.view_of()[0..n])
+            r.last = ended
+            let v: V = NONE
+            let came: Came = .Value
+            loop {
+                came = r.step(mut h, mut v)
+                if !(came is .Value) { break }
+                text = h.append(text, v)
+            }
+            r.compact()
+            if came is .Wrong { h.drop(text); text = v; break }
+        }
+    }
+    let _ = try Sys.close(fd)
+    for k in r.keys_kept() { h.drop(k) }
+    if error != 0 {
+        h.drop(text)
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("Error reading from ")
+        b.push_bytes(path)
+        return h.fail_bytes(b)
+    }
+    text
+}
+
+priv fn read_full(fd: i32, mut buf: Vec<u8>, at: u64, want: u64, mut error: i32) -> u64 needs { Sys } {
+    let got: u64 = 0
+    while got < want {
+        let n: i64 = try { Sys.read(fd, mut buf.slice_mut(at + got, at + want), want - got)? } catch { std.os.Errno { code } => { if code == 4 { continue }; error = code; 0 } }
+        if n <= 0 { break }
+        got += n.to_u64()
+    }
+    got
+}
+
+/// How many bytes are missing from the last character of `d`.
+priv fn cut_char(d: [u8]) -> u64 {
+    let i: u64 = d.len - 1
+    let seen: u64 = 1
+    while i > 0 && sequence_len(d[i]) == 255 { i -= 1; seen += 1 }
+    if i == 0 && d.len == 1 { return 0 }
+    let n: u64 = sequence_len(d[i])
+    if n == 0 || n == 255 || n < seen { 0 } else { n - seen }
+}
+
+priv fn is_there(path: [u8]) -> i32 needs { Sys } {
+    let st: [u8; 144] = [0u8; 144]
+    try { Sys.stat(c_path(path).view_of(), mut st)? } catch { std.os.Errno { code } => code }
+}
+
+priv fn path_of(parts: [[u8]]) -> Vec<u8> { let b: Vec<u8> = []; for p in parts { for c in p { b.push(c) } }; b }
+
+pub fn folder_of(path: [u8]) -> Vec<u8> {
+    let end: u64 = path.len
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    let k: u64 = end
+    while k > 0 && path[k - 1] != '/' { k -= 1 }
+    if k == 0 { return ['.'] }
+    while k > 1 && path[k - 1] == '/' { k -= 1 }
+    path[0..k].to_vec()
+}
+
+/// Finds the module `name`, or says that it isn't there.
+pub fn Vm.find_library(mut m: Vm, name: V, search: V, suffix: str, origin: Option<Vec<u8>>) -> V needs { Sys, std.sys.Env } {
+    if name.kind != STRING { return m.h.fail_with("Module path must be a string") }
+    let rel: Vec<u8> = m.h.bytes_of(name).to_vec()
+    if std.bytes.find_byte(rel, 0, rel.len(), 0) < rel.len() { return m.h.fail_with("Module path contains a NUL byte") }
+    let shown: str = utf8_of(rel)
+    if std.bytes.find_byte(rel, 0, rel.len(), '\\') < rel.len() { return m.h.fail_with("Modules must be named by relative paths using '/', not '\\' ($shown)") }
+    let parts: Vec<str> = shown.split("/")
+    if shown.is_empty() { parts = [] }
+    for i in 0..parts.len() {
+        if parts[i] == ".." { return m.h.fail_with("Relative paths to modules may not traverse to parent directories ($shown)") }
+        if i > 0 && parts[i] == parts[i - 1] { return m.h.fail_with("module names must not have equal consecutive components: $shown") }
+    }
+    if search.kind != ARRAY { return m.h.fail_with("Module search path must be an array") }
+    // As jq has it, the last part keeps the slash in front of it.
+    let base: Vec<u8> = match std.bytes.rfind_byte(rel, '/') { .Some(k) => rel.view_of()[k..].to_vec(), .None => rel.clone() }
+    let trouble: str = ""
+    let folders: Vec<Vec<u8>> = []
+    for i in 0..search.len.to_u64() {
+        let s: V = m.h.at(search, i)
+        if s.kind != STRING { continue }
+        let p: Vec<u8> = m.h.c_bytes(s).to_vec()
+        if p.len() > 1 && p[0] == '~' && p[1] == '/' {
+            if std.sys.Env.var_bytes("HOME") is .Some(home) { p = path_of([home.view_of(), "/", p.view_of()[2..]]) } else { trouble = "Could not expand ${utf8_of(p)}. (Could not find home directory.)"; continue }
+        }
+        if std.bytes.eq(p, ".") { folders.push(move p) }
+        else if std.bytes.starts_with(p, "$$ORIGIN/") { folders.push(path_of([m.h.bytes_of(m.origin), "/", p.view_of()[8..]])) }
+        else if (p.is_empty() || p[0] != '/') && origin is .Some(o) { folders.push(path_of([o, "/", p])) }
+        else { folders.push(move p) }
+    }
+    for f in folders {
+        if f.is_empty() { continue }
+        for tail in [path_of([rel, suffix]), path_of([rel, "/jq/main", suffix]), path_of([rel, "/", base, suffix])] {
+            let p: Vec<u8> = real_path(path_of([f, "/", tail]))
+            let e: i32 = is_there(p)
+            if e == 0 { return m.h.text_of(p) }
+            if e != 2 { break }
+        }
+    }
+    m.h.fail_with(if trouble.is_empty() { "module not found: $shown" } else { "module not found: $shown ($trouble)" })
+}
+
+pub fn Vm.say(mut m: Vm, text: [u8]) { m.c.said.push_str(utf8_of(text)); m.c.said.push_byte('\n') }
+
+/// Loads and binds what `program` imports. Answers how many mistakes there are.
+pub fn Vm.link(mut m: Vm, mut program: Block, origin: Option<Vec<u8>>, mut l: Loading) -> u64 needs { Sys, std.sys.Env } {
+    let deps: Vec<V> = m.c.take_imports(mut program)
+    let errors: u64 = 0
+    let i: u64 = deps.len()
+    while i > 0 {
+        i -= 1
+        let dep: V = deps[i]
+        let is_data: bool = m.h.look_str(dep, "is_data").kind == TRUE
+        let raw: bool = m.h.look_str(dep, "raw").kind == TRUE
+        let optional: bool = m.h.look_str(dep, "optional").kind == TRUE
+        let alias: V = m.h.look_str(dep, "as")
+        let name: Option<str> = if alias.kind == STRING { .Some(m.h.str_of(alias).to_owned()) } else { .None }
+        let search: V = m.h.look_str(dep, "search")
+        if search.kind == INVALID {
+            // Without a wish the folder of the one who asks comes first.
+            let dot: V = m.h.text(".")
+            search = m.h.array_of([dot])
+            search = m.h.join_arrays(search, m.h.keep(m.libraries))
+        } else if search.kind != ARRAY { search = m.h.array_of([m.h.keep(search)]) }
+        let found: V = m.find_library(m.h.look_str(dep, "relpath"), search, if is_data { ".json" } else { ".jq" }, origin)
+        if found.kind == INVALID {
+            if optional { continue }
+            let e: V = m.h.msg_of(found)
+            m.say(path_of(["jq: error: ", m.h.bytes_of(e), "\n"]))
+            return 1
+        }
+        let path: Vec<u8> = m.h.bytes_of(found).to_vec()
+        if is_data {
+            let b: Block = NOTHING
+            errors += m.library(path, true, raw, optional, name, mut b, mut l)
+            if errors == 0 && b.first != 0 { m.c.bind_library(b, program, name); m.c.bind_library(b, program, .None) }
+            continue
+        }
+        let k: u64 = 0
+        while k < l.libs.len() && !std.bytes.eq(l.libs[k].path, path) { k += 1 }
+        let b: Block = NOTHING
+        if k < l.libs.len() { b = l.libs[k].block } else {
+            errors += m.library(path, false, raw, optional, name, mut b, mut l)
+            if errors > 0 { continue }
+        }
+        m.c.bind_library(b, program, name)
+    }
+    errors
+}
+
+pub fn Vm.library(mut m: Vm, path: [u8], is_data: bool, raw: bool, optional: bool, name: Option<str>, mut out: Block, mut l: Loading) -> u64 needs { Sys, std.sys.Env } {
+    for o in l.open { if std.bytes.eq(o, path) { m.say(path_of(["jq: error: circular import of ", path, "\n"])); return 1 } }
+    let data: V = load_file(mut m.h, path, !is_data || raw)
+    if data.kind == INVALID {
+        if optional { return 0 }
+        let e: V = m.h.msg_of(data)
+        m.say(path_of(["jq: error loading data file ", path, ": ", m.h.bytes_of(e), "\n"]))
+        return 1
+    }
+    if is_data {
+        let n: u32 = m.c.name(name ?? "")
+        out = m.c.add(Inst { op: STORE_GLOBAL, constant: data, symbol: n })
+        l.libs.push(Library { path: path.to_vec(), block: out, data: true })
+        return 0
+    }
+    let code: std.bytes.Bytes = std.bytes.Bytes.new()
+    code.push_bytes(m.h.bytes_of(data))
+    m.h.drop(data)
+    m.c.sources.push(Source { name: utf8_of(path), code: move code })
+    let source: u32 = m.c.sources.len().to_u32() - 1
+    let errors: u64 = m.parse_library(source, mut out)
+    if errors > 0 { return errors }
+    l.open.push(path.to_vec())
+    errors = m.link(mut out, .Some(folder_of(path)), mut l)
+    l.open.truncate(l.open.len() - 1)
+    out = m.c.bind_self(out)
+    l.libs.push(Library { path: path.to_vec(), block: out, data: false })
+    errors
+}
+
+pub fn Vm.parse_library(mut m: Vm, source: u32, mut out: Block) -> u64 {
+    let errors: u64 = parse(mut m.c, mut m.h, source, mut out)
+    if errors > 0 { return errors }
+    if m.c.has_main(out) { m.c.locate(source, UNKNOWN, "jq: error: library should only have function definitions, not a main expression"); return 1 }
+    0
+}
+
+pub fn Vm.module_meta(mut m: Vm, name: V) -> V needs { Sys, std.sys.Env } {
+    let found: V = m.find_library(name, m.libraries, ".jq", .None)
+    if found.kind == INVALID { return found }
+    let path: Vec<u8> = m.h.bytes_of(found).to_vec()
+    m.h.drop(found)
+    let data: V = load_file(mut m.h, path, true)
+    if data.kind == INVALID { m.h.drop(data); return NIL }
+    let code: std.bytes.Bytes = std.bytes.Bytes.new()
+    code.push_bytes(m.h.bytes_of(data))
+    m.c.sources.push(Source { name: utf8_of(path), code: move code })
+    let b: Block = NOTHING
+    let errors: u64 = m.parse_library(m.c.sources.len().to_u32() - 1, mut b)
+    if m.c.said.len() > 0 { m.out.tell(m.c.said.view_of()); m.c.said.clear() }
+    if errors > 0 { return NIL }
+    let meta: V = if b.first != 0 && m.c.op(b.first) == MODULEMETA { m.h.keep(m.c.const_of(b)) } else { m.h.object() }
+    let deps: V = m.h.array()
+    for d in m.c.take_imports(mut b) { deps = m.h.append(deps, m.h.keep(d)) }
+    let defs: V = m.h.array()
+    let seen: std.Set<str> = Set.new()
+    let i: u32 = b.first
+    while i != 0 {
+        let it: Inst = m.c.insts[i.to_u64()]
+        if it.op == CLOSURE_CREATE { let s: str = "${m.c.names[it.symbol.to_u64()]}/${it.formals}"; if seen.insert(s.clone()) { let t: V = m.h.text(move s); defs = m.h.append(defs, t) } }
+        i = it.next
+    }
+    meta = m.h.put_str(meta, "deps", deps)
+    m.h.put_str(meta, "defs", defs)
+}
+
+/// Compiles the program `text`. False when it has mistakes, which `m.c.said` tells about.
+pub fn Vm.compile(mut m: Vm, text: [u8], args: V) -> bool needs { Sys, std.sys.Env } {
+    let code: std.bytes.Bytes = std.bytes.Bytes.new()
+    code.push_bytes(text)
+    m.c.sources.push(Source { name: "<top-level>", code: move code })
+    let program: Block = NOTHING
+    let errors: u64 = parse(mut m.c, mut m.h, 0, mut program)
+    let l: Loading = Loading { libs: [], open: [] }
+    if errors == 0 {
+        if !m.c.has_main(program) { m.c.say("jq: error: Top-level program not given (try \".\")"); errors = 1 } else {
+            if std.sys.Env.var_bytes("HOME") is .Some(home) {
+                // ~/.jq belongs to every program, if it is there.
+                let nameless: V = m.h.text("")
+                let import: Block = import_of(mut m.c, mut m.h, nameless, NONE, false)
+                let meta: V = m.h.object()
+                meta = m.h.put_str(meta, "optional", YES)
+                let place: V = m.h.text_of(home.view_of())
+                meta = m.h.put_str(meta, "search", place)
+                import = import_with(mut m.c, mut m.h, import, meta)
+                program = m.c.join(import, program)
+            }
+            let origin: Vec<u8> = m.h.bytes_of(m.program_origin).to_vec()
+            errors = m.link(mut program, .Some(origin), mut l)
+            if errors == 0 {
+                let libs: Block = NOTHING
+                for x in l.libs { libs = m.c.join(libs, x.block) }
+                let all: Block = m.c.join(libs, program)
+                program = m.c.drop_unreferenced(all)
+            }
+        }
+    }
+    if errors == 0 { program = m.add_builtins(program); errors = m.c.compile_all(mut m.h, program, args, m.env) }
+    if errors > 0 { m.c.say(if errors > 1 { "jq: $errors compile errors" } else { "jq: 1 compile error" }) }
+    errors == 0
+}
+
+/// Which names in `b` still mean nothing, with how many arguments they are given.
+pub fn Code.open_calls(c: Code, b: Block, mut into: std.Set<(u32, i64)>) {
+    let i: u32 = b.first
+    while i != 0 {
+        let it: Inst = c.insts[i.to_u64()]
+        if it.any_unbound {
+            if it.op == CALL_JQ && it.bound_by == 0 { let _ = into.insert((it.symbol, it.actuals)) }
+            if it.sub.first != 0 { c.open_calls(it.sub, mut into) }
+            if it.args.first != 0 { c.open_calls(it.args, mut into) }
+        }
+        i = it.next
+    }
+}
+
+/// Puts jq's functions in front, from the last to the first, and only those that are called.
+pub fn Vm.add_builtins(mut m: Vm, given: Block) -> Block {
+    let program: Block = given
+    let open: std.Set<(u32, i64)> = Set.new()
+    m.c.open_calls(program, mut open)
+    if open.is_empty() { return program }
+    let called: std.Set<str> = Set.new()
+    for x in open.items_view() { let _ = called.insert("${m.c.names[x.0.to_u64()]}/${x.1}") }
+    if called.contains("builtins/0") {
+        let list: V = m.builtin_list()
+        let k: Block = m.c.constant(list)
+        let n: u32 = m.c.name("builtins")
+        let f: Block = m.c.function(n, NOTHING, k)
+        program = m.c.bind_referenced(f, program)
+    }
+    let i: u64 = DEFINED.len()
+    while i > 0 {
+        i -= 1
+        if !called.contains("${DEFINED[i].0}/${DEFINED[i].1}") { continue }
+        let code: std.bytes.Bytes = std.bytes.Bytes.new()
+        code.push_str(DEFINED[i].2)
+        m.c.sources.push(Source { name: "<builtin>", code: move code })
+        let b: Block = NOTHING
+        let _ = parse(mut m.c, mut m.h, m.c.sources.len().to_u32() - 1, mut b)
+        let more: std.Set<(u32, i64)> = Set.new()
+        m.c.open_calls(b, mut more)
+        for x in more.items_view() { let _ = called.insert("${m.c.names[x.0.to_u64()]}/${x.1}") }
+        program = m.c.bind_referenced(b, program)
+    }
+    for name in ["range", "path", "not", "empty"] {
+        if !called.contains(if name == "range" { "range/2" } else if name == "path" { "path/1" } else { "$name/0" }) { continue }
+        let b: Block = m.own_code(name)
+        program = m.c.bind_referenced(b, program)
+    }
+    for k in 0..FUNCTIONS.len() {
+        let (name, takes): (str, i64) = FUNCTIONS[k]
+        if name.is_empty() || !called.contains("$name/$takes") { continue }
+        let n: u32 = m.c.name(name)
+        let b: Block = m.c.add(Inst { op: CLOSURE_CREATE_C, symbol: n, number: k.to_u32(), formals: takes })
+        program = m.c.bind_referenced(b, program)
+    }
+    program
+}
+
+/// The functions that are written in instructions.
+pub fn Vm.own_code(mut m: Vm, name: str) -> Block {
+    let n: u32 = m.c.name(name)
+    if name == "empty" { let b: Block = m.c.simple(BACKTRACK); return m.c.function(n, NOTHING, b) }
+    if name == "not" { let a: Block = m.c.constant(NO); let b: Block = m.c.constant(YES); let c: Block = m.c.condbranch(a, b); return m.c.function(n, NOTHING, c) }
+    if name == "path" {
+        let arg: u32 = m.c.name("arg")
+        let p: Block = m.c.unbound(CLOSURE_PARAM, arg)
+        let a: Block = m.c.simple(PATH_BEGIN)
+        let b: Block = m.c.call(arg, NOTHING)
+        let c: Block = m.c.simple(PATH_END)
+        let body: Block = m.c.all([a, b, c])
+        return m.c.function(n, p, body)
+    }
+    let start: u32 = m.c.name("start")
+    let end: u32 = m.c.name("end")
+    let a: Block = m.c.unbound(CLOSURE_PARAM, start)
+    let b: Block = m.c.unbound(CLOSURE_PARAM, end)
+    let params: Block = m.c.join(a, b)
+    let v: Block = m.c.fresh_store("rangevar")
+    let s: Block = m.c.fresh_store("rangestart")
+    let d1: Block = m.c.simple(DUP)
+    let c1: Block = m.c.call(start, NOTHING)
+    let c2: Block = m.c.call(end, NOTHING)
+    let d2: Block = m.c.simple(DUP)
+    let load: Block = m.c.load_of(s)
+    let r: Block = m.c.range_of(v)
+    let body: Block = m.c.all([d1, c1, s, c2, d2, load, v, r])
+    m.c.function(n, params, body)
+}
+
+pub fn Vm.builtin_list(mut m: Vm) -> V {
+    let a: V = m.h.array()
+    let i: u64 = FUNCTIONS.len()
+    while i > 0 { i -= 1; let (name, takes): (str, i64) = FUNCTIONS[i]; if !name.is_empty() && name.byte(0) != '_' { let t: V = m.h.text("$name/$takes"); a = m.h.append(a, t) } }
+    for s in ["empty/0", "not/0", "path/1", "range/2"] { let t: V = m.h.text(s.clone()); a = m.h.append(a, t) }
+    for (name, takes, _) in DEFINED { if name.byte(0) != '_' { let t: V = m.h.text("$name/$takes"); a = m.h.append(a, t) } }
+    let t: V = m.h.text("builtins/0")
+    m.h.append(a, t)
+}
