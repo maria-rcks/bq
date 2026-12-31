@@ -2,7 +2,7 @@
 
 ## Build
 
-You need Linux on x86-64 with a processor that has AVX2, [Blood](https://blood-lang.org) 0.0.22, clang 16 or newer, lld, and musl's static library (`musl-tools` on Debian and Ubuntu).
+You need Linux on x86-64 with a processor that has AVX2, [Blood](https://blood-lang.org) 0.0.28, clang 16 or newer, lld, and musl's static library (`musl-tools` on Debian and Ubuntu).
 
 ```sh
 ./build          # makes out/jq

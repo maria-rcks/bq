@@ -17,7 +17,7 @@ Fastest in 22 of 55 tests, tied in 23, behind in 10. Behind are the keys of one 
 ## Build
 
 ```sh
-./build        # needs Blood 0.0.22, clang 16 or newer, lld and musl-tools; makes out/jq
+./build        # needs Blood 0.0.28, clang 16 or newer, lld and musl-tools; makes out/jq
 ```
 
 Put it on `PATH` as `jq`. It runs on Linux on x86-64 with AVX2.
