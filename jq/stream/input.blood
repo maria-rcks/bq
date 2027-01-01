@@ -21,7 +21,7 @@ priv fn refill_host_source(
     source: Input,
     mut fd: Option<i32>,
     mut data: std.bytes.Bytes,
-) -> bool needs { std.sys.Stdio, std.sys.Fs } fails { Fault } {
+) -> bool needs { std.os.Libc, std.sys.Stdio, std.sys.Fs } fails { Fault } {
     match source {
         .Stdin => try {
             std.sys.Stdio.read_in(mut data)? == 0
@@ -44,7 +44,7 @@ priv fn refill_host_source(
     }
 }
 
-priv fn release_host_fd(mut fd: Option<i32>) needs { std.sys.Fs } {
+priv fn release_host_fd(mut fd: Option<i32>) needs { std.sys.Fs, std.os.Libc } {
     let open = move fd
     fd = .None
     if open is .Some(f) { let _ = try std.sys.Fs.close(std.os.from_raw(f)) }
@@ -82,7 +82,7 @@ priv layer CommandHost: QueryHost needs { std.sys.Stdio, std.sys.Fs, std.sys.Env
 /// Sandboxed `QueryHost` for in-process callers (such as `bsh`): reads only through the caller's
 /// `std.sys.Fs` / `std.sys.Stdio` capabilities, with deterministic clock/UTC/empty environment and
 /// no host module loading or raw fd 2 writes.
-priv layer SandboxHost: QueryHost needs { std.sys.Stdio, std.sys.Fs } {
+priv layer SandboxHost: QueryHost needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } {
     fn refill(source: Input, mut fd: Option<i32>, mut data: std.bytes.Bytes) -> bool fails { Fault } {
         refill_host_source(source, mut fd, mut data)?
     }

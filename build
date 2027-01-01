@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds out/jq, a static program for Linux on x86-64 with AVX2. Blood gives LLVM's code, clang and lld
-# link it with musl. Needs Blood 0.0.28, clang 16 or newer, lld, and musl's static library.
+# link it with musl. Needs Blood 0.0.30, clang 16 or newer, lld, and musl's static library.
 set -euo pipefail
 cd "$(dirname "$0")"; out=out t=jq
 m=${MUSL:-/usr/lib/x86_64-linux-musl}; [ -f "$m/libc.a" ] || { echo "no libc.a in $m; install musl-tools or set MUSL" >&2; exit 1; }
